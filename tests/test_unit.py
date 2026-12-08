@@ -226,6 +226,9 @@ class EpMarkTest(unittest.TestCase):
                      "round-trip min/avg/max = 10.1/23.6/30.2 ms"):
             r = self.sb.source("ping() { echo '%s'; }; _rtt" % line)
             self.assertEqual(r.stdout, "24", (line, r.stderr))
+        # BusyBox ping 不认 -i 参数时会直接报错且无标准输出，此时应自动去掉 -i 重试
+        r = self.sb.source('ping() { case " $* " in *" -i "*) return 1 ;; esac; echo "round-trip min/avg/max = 5.0/12.4/20.0 ms"; }; _rtt')
+        self.assertEqual(r.stdout, "12", r.stderr)
         r = self.sb.source("ping() { return 1; }; _rtt || echo NONE")
         self.assertEqual(r.stdout.strip(), "NONE")
 
@@ -541,6 +544,31 @@ class MultiLandingTest(unittest.TestCase):
         r = self.sb.source('WGL_WAIT=25; gw_wait nonexistent && echo OK || echo FAIL')
         self.assertEqual(r.stdout.strip(), "FAIL")
 
+    def test_add_landing_rolls_back_on_gw_check_failure(self):
+        conf = self.sb.tmp / "jp.conf"
+        conf.write_text(wg_conf(rand_key(), rand_key(), "1.2.3.4:51820"))
+        # 假 sing-box check 失败，应回滚 LANDINGS 并清理新建的落地目录
+        fake_sb = self.sb.lib / "sing-box"
+        fake_sb.write_text("#!/bin/sh\nexit 1\n")
+        fake_sb.chmod(0o755)
+        r = self.sb.source('do_add_landing jp', {"WG_CONF_FILE": str(conf), "WG_PORTS": "31099"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.sb.etc / "landings" / "jp").exists())
+        self.assertIn("LANDINGS=us uk sg", (self.sb.etc / "state").read_text().splitlines())
+
+    def test_sb_fetch_ignores_null_digest(self):
+        # GitHub API 里 digest 为 null 时不能当成真实 sha256 导致误报校验失败
+        api = '{"assets":[{"name":"sing-box-1.14.2-linux-amd64.tar.gz","digest":null},{"name":"other.tar.gz","digest":"sha256:' + 'a' * 64 + '"}]}'
+        code = (
+            '_asset="sing-box-1.14.2-linux-amd64.tar.gz"\n'
+            '_want=$(printf "%s" "$API" | tr \',{}\' \'\\n\\n\\n\' | awk -v a="\\"${_asset}\\"" \'\n'
+            '  index($0, "\\"name\\"") { hit = (index($0, a) > 0); next }\n'
+            '  hit && index($0, "\\"digest\\"") && index($0, "sha256:") { sub(/.*sha256:/, ""); gsub(/[^0-9A-Fa-f].*/, ""); if (length($0) == 64) print tolower($0); exit }\')\n'
+            'echo "WANT=[$_want]"\n'
+        )
+        r = self.sb.source(code, {"API": api})
+        self.assertEqual(r.stdout.strip(), "WANT=[]", r.stderr)
+
 
 @unittest.skipUnless(have_bins(), "需要 WGL_TEST_BIN（xray、sing-box、hysteria）")
 class GatewayAndPatchTest(unittest.TestCase):
@@ -676,6 +704,7 @@ class GatewayAndPatchTest(unittest.TestCase):
         r = self.sb.source('find_jq; PORTS="41010"; cfg_wg_ports xray "%s" "41010"' % cfg)
         self.assertEqual(r.stdout.strip(), "31010")
         r = self.sb.source('find_jq; PORTS="45001"; cfg_wg_ports hysteria "%s" "45000-45010"' % cfg)
+        self.assertEqual(r.stdout.strip(), "443")
         r2 = self.sb.source("find_jq; PORTS='41010'; discover_nodes")
         self.assertIn("|41010", r2.stdout)
 

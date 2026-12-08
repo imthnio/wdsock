@@ -98,7 +98,7 @@ WGL_TRACE_URL=${WGL_TRACE_URL:-https://1.1.1.1/cdn-cgi/trace}                   
 WGL_PROBE_URL=${WGL_PROBE_URL:-https://speed.cloudflare.com/__down?bytes=2000000}  # 试路：2MB，看大包能不能过
 WGL_SPEED_URL=${WGL_SPEED_URL:-https://speed.cloudflare.com/__down?bytes=25000000} # 测速：25MB
 WGL_WAIT=${WGL_WAIT:-25}                          # 等网关启动最多几秒
-WGL_RAW_URL=${WGL_RAW_URL:-https://raw.githubusercontent.com/imthnio/VPS-WireGuard-luodi/main/wg-luodi.sh}
+WGL_RAW_URL=${WGL_RAW_URL:-https://raw.githubusercontent.com/imthnio/WireGuard/main/wg-luodi.sh}
 GH_MIRRORS=${GH_MIRRORS:-"https://v6.gh-proxy.org/ https://gh.llkk.cc/ https://ghproxy.net/"}
 SB_FALLBACK_VER="1.14.2"
 
@@ -753,8 +753,8 @@ _sb_fetch() { # _sb_fetch <版本> <包类型，如 amd64-musl> <发布接口内
   fi
   # GitHub 的发布接口会给每个文件附上 sha256（digest），拿到了就核对
   _want=$(printf '%s' "$3" | tr ',{}' '\n\n\n' | awk -v a="\"${_asset}\"" '
-      index($0, "\"name\"") && index($0, a) { hit = 1; next }
-      hit && index($0, "\"digest\"") { sub(/.*sha256:/, ""); gsub(/[" \r]/, ""); print tolower($0); exit }')
+      index($0, "\"name\"") { hit = (index($0, a) > 0); next }
+      hit && index($0, "\"digest\"") && index($0, "sha256:") { sub(/.*sha256:/, ""); gsub(/[^0-9A-Fa-f].*/, ""); if (length($0) == 64) print tolower($0); exit }')
   if [ -n "$_want" ]; then
     _have=$(_sha256 "$_tmp/sb.tgz")
     if [ -n "$_have" ] && [ "$_have" != "$_want" ]; then
@@ -2461,7 +2461,9 @@ _speed_par() { # _speed_par <N> [curl 参数…]
 # 到 1.1.1.1 的平均延迟（毫秒），ping 的参数（比如 -m 标记）原样传进去。iputils 和 busybox 的输出都认。
 _rtt() { # _rtt [ping 参数…]
   _has ping || return 1
-  ping -c 4 -i 0.3 -W 2 "$@" 1.1.1.1 2>/dev/null | awk '/min\/avg/ { sub(/.*= */, ""); split($0, a, "/"); if (a[2] + 0 > 0) { printf "%.0f", a[2]; f = 1 } } END { exit !f }'
+  _ro=$(ping -c 4 -i 0.3 -W 2 "$@" 1.1.1.1 2>/dev/null)
+  [ -n "$_ro" ] || _ro=$(ping -c 4 -W 2 "$@" 1.1.1.1 2>/dev/null)
+  printf '%s\n' "$_ro" | awk '/min\/avg/ { sub(/.*= */, ""); split($0, a, "/"); if (a[2] + 0 > 0) { printf "%.0f", a[2]; f = 1 } } END { exit !f }'
 }
 # 按测出来的几个数字说清楚瓶颈在哪一段（只做比较，不联网，方便测试）。
 #   参数：直接经 WireGuard 网卡（1 个连接）、同上（4 个连接）、经网关（节点实际走的路）、服务器平时的出口
@@ -2746,7 +2748,7 @@ do_test() { # do_test [端口]
         if [ "$_srv" = "::1" ]; then _via="IPv6 连入"; else _via="IPv4 连入"; fi
         _ob=$(client_outbound "$k" "$c" "$_p" "$_srv")
         if [ -z "$_ob" ]; then say "  - $(kind_cn "$k") 端口 $_p：这种节点脚本测不了，请用手机客户端连上它，打开 ip.sb 看。"; break; fi
-        _lp=$(pick_free_port "$_p")
+        _lp=$(pick_free_port "$_p") || { err "找不到空闲端口来测试端口 $_p"; break; }
         "$JQ" -n --argjson ob "$_ob" --argjson lp "$_lp" \
           '{log: {level: "error"}, inbounds: [{type: "mixed", listen: "127.0.0.1", listen_port: $lp}], outbounds: [$ob + {tag: "node"}]}' > "$_tdir/c.json"
         "$SB" run -c "$_tdir/c.json" </dev/null > "$_tdir/c.log" 2>&1 &
@@ -3066,6 +3068,7 @@ do_install() {
     _has ip && { kernel_down; kernel_down ""; }
     rm -rf "$LANDINGS_DIR"
   elif installed; then
+    _keep_sp=$(st_get SOCKS_PORT); _keep_dp=$(st_get DNS_PORT)
     _has ip && kernel_down ""
   fi
   [ -f "$CONF" ] && cp -p "$CONF" "$CONF.prev"
@@ -3307,7 +3310,14 @@ do_add_landing() { # do_add_landing [名字]：再加一份 WireGuard 配置（�
   _old_landings="$LANDINGS"
   st_set LANDINGS "${LANDINGS:+$LANDINGS }$_name"
   LANDINGS="${LANDINGS:+$LANDINGS }$_name"
-  gen_gateway
+  if ! write_gw_json "$GW_JSON.new" || ! "$SB" check -c "$GW_JSON.new" >/dev/null 2>&1; then
+    rm -f "$GW_JSON.new"
+    rm -rf "$(_landing_dir "$_name")"
+    st_set LANDINGS "$_old_landings"; LANDINGS="$_old_landings"
+    _unlock
+    die "新落地生成的网关配置没通过检查，已撤销添加。"
+  fi
+  mv -f "$GW_JSON.new" "$GW_JSON"; chmod 600 "$GW_JSON"
   if ! start_and_check_gateway "$_name"; then
     warn "新落地的网关启动失败，撤销这次添加。"
     _has ip && kernel_down "$_name"
@@ -3464,7 +3474,7 @@ do_restart() {
 do_uninstall() {
   need_root
   installed || [ -d "$WGL_DIR" ] || die "没有安装 wg-luodi。"
-  find_jq || ensure_tools
+  find_jq || { detect_os; ensure_tools; }
   INIT=$(st_get INIT); [ -n "$INIT" ] || detect_init
   PORTS=""
   if [ "$1" != "-y" ] && [ "${WG_YES:-0}" != 1 ]; then
@@ -3490,7 +3500,7 @@ do_uninstall() {
   rm -f "$WGL_CMD"
   rm -rf "$WGL_LIB"
   if [ "$_bad" = 1 ]; then
-    _keep="/root/wg-luodi-backup-$(date +%Y%m%d%H%M%S)"
+    _keep="${HOME:-/root}/wg-luodi-backup-$(date +%Y%m%d%H%M%S)"
     mkdir -p "$_keep" && cp -rp "$WGL_DIR/backup" "$_keep/" 2>/dev/null
     warn "有的节点配置没能自动恢复，原始备份留在 $_keep，可以手动还原。"
   fi
