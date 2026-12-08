@@ -1,4 +1,4 @@
-# 小白一键 WireGuard 落地（wg-luodi）
+# 小白一键 WireGuard 落地
 
 
 支持 Debian / Ubuntu / CentOS / Rocky / AlmaLinux / Alpine，x86_64 和 ARM64；
