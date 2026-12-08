@@ -12,3 +12,10 @@ PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; U=htt
 ```
 
 
+
+
+## 已经安装的服务器更新
+
+```bash
+wg-luodi update
+```
