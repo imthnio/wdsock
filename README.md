@@ -1,4 +1,4 @@
-# 小白一键 WireGuard 落地
+# 小白一键 ip落地（wg/sock5）
 
 
 支持 Debian / Ubuntu / CentOS / Rocky / AlmaLinux / Alpine，x86_64 和 ARM64；
