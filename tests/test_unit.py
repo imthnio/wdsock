@@ -932,5 +932,142 @@ class MultiPatchTest(unittest.TestCase):
         self.assertIn("已经在走", self.apply("31001", "xray", cfg).stdout)   # 再跑一次就不动了
 
 
+class Socks5Test(unittest.TestCase):
+    """SOCKS5 链接自动识别、解析、粘贴、生成网关配置（单落地及与 WireGuard 混合）、内核模式跳过。"""
+    def setUp(self):
+        self.sb = Sandbox()
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def parse(self, text):
+        f = self.sb.tmp / "s5.conf"
+        f.write_bytes(text.encode())
+        return self.sb.source(
+            'parse_conf "%s" && echo "OK|$LANDING_TYPE|$WG_EP_HOST|$WG_EP_PORT|$WG_EP_KIND|$S5_USER|$S5_PASS|$S5_NAME" || echo "ERR|$PARSE_ERR"' % f
+        )
+
+    def test_parse_auth_and_remark(self):
+        uri = "socks5://1e76adcae9514f5a:2ff9c73147f03500f31c8c5d50a751ae@108.165.12.217:59517#无限-1Socks5\n"
+        out = self.parse(uri).stdout.strip().split("|")
+        self.assertEqual(out, [
+            "OK", "socks5", "108.165.12.217", "59517", "4",
+            "1e76adcae9514f5a", "2ff9c73147f03500f31c8c5d50a751ae", "无限-1Socks5",
+        ])
+
+    def test_parse_variants(self):
+        # 无认证、域名、带路径和查询参数
+        out = self.parse("\ufeff  SOCKS5H://proxy.example.com:1080/?foo=bar#my%20node\r\n").stdout.strip().split("|")
+        self.assertEqual(out, ["OK", "socks5", "proxy.example.com", "1080", "name", "", "", "my node"])
+        # IPv6 + URL 编码密码（含 @ 和 :）
+        out = self.parse("socks://u%401:p%3A%402@[2001:db8::1]:01080#v6\n").stdout.strip().split("|")
+        self.assertEqual(out, ["OK", "socks5", "2001:db8::1", "1080", "6", "u@1", "p:@2", "v6"])
+        # 密码本身含原始 : 和 @（按最后一个 @、第一个 : 拆分）
+        out = self.parse("socks5://user:pa:ss@word@1.2.3.4:1080\n").stdout.strip().split("|")
+        self.assertEqual(out, ["OK", "socks5", "1.2.3.4", "1080", "4", "user", "pa:ss@word", ""])
+
+    def test_parse_errors(self):
+        for bad, word in (
+            ("socks5://1.2.3.4\n", "端口"),
+            ("socks5://1.2.3.4:70000\n", "端口"),
+            ("socks5://2001:db8::1:1080\n", "方括号"),
+            ("socks5://bad host:1080\n", "地址"),
+        ):
+            out = self.parse(bad).stdout
+            self.assertTrue(out.startswith("ERR|"), (bad, out))
+            self.assertIn(word, out)
+
+    def test_paste_auto_detects_single_line(self):
+        f = self.sb.tmp / "p.conf"
+        stdin = "\nsocks5://u1:p1@10.20.30.40:1080#测试\n45192\n"
+        r = self.sb.source(
+            'read_conf_paste "%s" && parse_conf "%s" && echo "GOT $LANDING_TYPE $WG_EP_HOST:$WG_EP_PORT $S5_USER:$S5_PASS $S5_NAME"; echo "REST: $(cat)"' % (f, f),
+            stdin=stdin,
+        )
+        self.assertIn("GOT socks5 10.20.30.40:1080 u1:p1 测试", r.stdout)
+        self.assertIn("REST: 45192", r.stdout)
+
+    def test_get_conf_accepts_uri_in_env(self):
+        f = self.sb.tmp / "e.conf"
+        r = self.sb.source(
+            'get_conf "%s" && echo "OK $LANDING_TYPE $WG_EP_HOST:$WG_EP_PORT"' % f,
+            {"WG_CONF_FILE": "socks5://u:p@1.2.3.4:1080#env"},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK socks5 1.2.3.4:1080", r.stdout)
+
+    def _add_landing(self, name, content, sp, dp, ports="31001", fam="4"):
+        d = self.sb.etc / "landings" / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "wg.conf").write_text(content)
+        (d / "state").write_text("PORTS=%s\nEP_FAM=%s\nEP_MARK=\nSOCKS_PORT=%s\nDNS_PORT=%s\n" % (ports, fam, sp, dp))
+
+    def test_gw_json_socks5_standalone(self):
+        self.sb.etc.mkdir(exist_ok=True)
+        (self.sb.etc / "state").write_text("MODE=userspace\nLANDINGS=s5a s5b\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
+        self._add_landing("s5a", "socks5://alice:secret@108.165.12.217:59517#无限-1Socks5\n", 41001, 41002, "31001")
+        self._add_landing("s5b", "socks5://proxy.example.com:1080\n", 41003, 41004, "31002")
+        out = self.sb.etc / "gw.json"
+        r = self.sb.source('MODE=userspace; write_gw_json "%s"' % out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        g = json.loads(out.read_text())
+        self.assertNotIn("endpoints", g)
+        obs = {o["tag"]: o for o in g["outbounds"]}
+        self.assertEqual(obs["s5-s5a"]["type"], "socks")
+        self.assertEqual(obs["s5-s5a"]["server"], "108.165.12.217")
+        self.assertEqual(obs["s5-s5a"]["server_port"], 59517)
+        self.assertEqual(obs["s5-s5a"]["version"], "5")
+        self.assertEqual(obs["s5-s5a"]["username"], "alice")
+        self.assertEqual(obs["s5-s5a"]["password"], "secret")
+        # 无认证时不含 username / password 字段
+        self.assertNotIn("username", obs["s5-s5b"])
+        self.assertNotIn("password", obs["s5-s5b"])
+        # DNS 使用 TCP 走 SOCKS5 出站，且含 local 解析代理域名
+        dns_svrs = {s["tag"]: s for s in g["dns"]["servers"]}
+        self.assertEqual(dns_svrs["wg-dns-s5a"]["type"], "tcp")
+        self.assertEqual(dns_svrs["wg-dns-s5a"]["detour"], "s5-s5a")
+        self.assertIn("local", dns_svrs)
+        # 入站不强制本地 resolve（让域名直接交给上游 SOCKS5 解析）
+        self.assertFalse(any(x.get("action") == "resolve" for x in g["route"]["rules"]))
+        self.assertIn({"inbound": ["socks-s5a"], "outbound": "s5-s5a"}, g["route"]["rules"])
+
+    def test_gw_json_mixed_wg_and_socks5(self):
+        self.sb.etc.mkdir(exist_ok=True)
+        self._add_landing("us", wg_conf(rand_key(), rand_key(), "1.1.1.1:51820"), 41001, 41002, "31001")
+        self._add_landing("jp", "socks5://u:p@2.2.2.2:1080#jp\n", 41003, 41004, "31002")
+        # 内核模式混合：WG 用 direct(bind_interface)，SOCKS5 用 socks
+        (self.sb.etc / "state").write_text("MODE=kernel\nLANDINGS=us jp\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
+        out = self.sb.etc / "gw-k.json"
+        r = self.sb.source('MODE=kernel; write_gw_json "%s"' % out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gk = json.loads(out.read_text())
+        self.assertNotIn("endpoints", gk)
+        obs = {o["tag"]: o for o in gk["outbounds"]}
+        self.assertEqual(obs["wg-out-us"]["type"], "direct")
+        self.assertEqual(obs["wg-out-us"]["bind_interface"], "wg-us")
+        self.assertEqual(obs["s5-jp"]["type"], "socks")
+        self.assertEqual(obs["s5-jp"]["server"], "2.2.2.2")
+        self.assertIn("local", {s["tag"] for s in gk["dns"]["servers"]})
+        # 无网卡模式混合：WG 在 endpoints，SOCKS5 在 outbounds
+        (self.sb.etc / "state").write_text("MODE=userspace\nLANDINGS=us jp\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
+        out2 = self.sb.etc / "gw-u.json"
+        r = self.sb.source('MODE=userspace; write_gw_json "%s"' % out2)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gu = json.loads(out2.read_text())
+        self.assertEqual([e["tag"] for e in gu["endpoints"]], ["wg-us"])
+        self.assertEqual([o["tag"] for o in gu["outbounds"]], ["s5-jp"])
+
+    def test_kernel_up_and_ensure_skip_socks5(self):
+        self.sb.etc.mkdir(exist_ok=True)
+        (self.sb.etc / "state").write_text("MODE=kernel\nLANDINGS=jp\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
+        self._add_landing("jp", "socks5://u:p@2.2.2.2:1080#jp\n", 41003, 41004, "31002")
+        r = self.sb.source('MODE=kernel; kernel_up jp && kernel_ensure jp && echo "OK"')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK", r.stdout)
+        # 没有为 SOCKS5 落地创建 WireGuard 网卡
+        ip_log = (self.sb.tmp / "ip.log").read_text() if (self.sb.tmp / "ip.log").exists() else ""
+        self.assertNotIn("type wireguard", ip_log)
+
+
 if __name__ == "__main__":
     unittest.main()
