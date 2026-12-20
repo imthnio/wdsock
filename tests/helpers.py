@@ -57,9 +57,8 @@ def free_port():
         p = s1.getsockname()[1]
         s1.close()
         try:
-            s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s2.bind(("0.0.0.0", p))
-            s2.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s2:
+                s2.bind(("0.0.0.0", p))
         except OSError:
             continue
         if 20000 <= p <= 60000:
@@ -83,9 +82,10 @@ case "$*" in
   *"rule del"*) exit 1 ;;
   *"rule show"*) [ -n "$FAKE_IP_RULES" ] && printf '%b' "$FAKE_IP_RULES"; exit 0 ;;
   "link add dev wgl-probe0 type wireguard") [ "$FAKE_NO_KMOD" = 1 ] && exit 1; exit 0 ;;
-  "link show dev wg-"*) [ -f "$FAKE_LOG.link" ] && exit 0 || exit 1 ;;
-  "link add dev wg-"*) touch "$FAKE_LOG.link"; exit 0 ;;
-  "link del dev wg-"*) [ -f "$FAKE_LOG.link" ] || exit 1; rm -f "$FAKE_LOG.link"; exit 0 ;;
+  "-o link show dev wg-"*) [ -f "$FAKE_LOG.$5" ] && echo "link alias wg-luodi-managed"; exit 0 ;;
+  "link show dev wg-"*) [ -f "$FAKE_LOG.$4" ] && exit 0 || exit 1 ;;
+  "link add dev wg-"*) touch "$FAKE_LOG.$4"; exit 0 ;;
+  "link del dev wg-"*) [ -f "$FAKE_LOG.$4" ] || exit 1; rm -f "$FAKE_LOG.$4"; exit 0 ;;
 esac
 exit 0
 '''
@@ -254,7 +254,7 @@ class Sandbox:
             "WGL_ALLOW_NONROOT": "1", "WGL_DIR": str(self.etc), "WGL_WGDIR": str(self.etc / "wireguard"), "WGL_LIB": str(self.lib),
             "WGL_CMD": str(self.cmd), "WGL_SD": str(self.tmp / "systemd"), "WGL_INITD": str(self.initd),
             "XN_NODES": str(self.nodes), "XN_BIN_DIR": str(self.bindir), "WGL_INIT": "openrc",
-            "WGL_NO_PROC_SCAN": "1", "WGL_KNOWN_PATHS": "", "WGL_NO_PKG": "1", "WGL_WAIT": "15",
+            "WGL_IP_URLS": "http://127.0.0.1:1/", "WGL_NO_PROC_SCAN": "1", "WGL_KNOWN_PATHS": "", "WGL_NO_PKG": "1", "WGL_WAIT": "15",
             "FAKE_LOG": str(self.tmp / "fake.log"), "FAKE_SVC_DIR": str(self.svc), "FAKE_SH": " ".join(self.sh),
         }
 

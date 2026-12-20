@@ -75,7 +75,7 @@ export PATH
 # 本脚本写出的文件默认只有 root 能读（里面有钥匙）。
 umask 077
 
-WGL_VERSION="1.2.1"
+WGL_VERSION="1.2.2"
 
 # ---------- 1. 文件放在哪里 ----------
 # 所有路径都能用同名环境变量改（测试时用），正常使用不用管。
@@ -98,9 +98,9 @@ WGL_TRACE_URL=${WGL_TRACE_URL:-https://1.1.1.1/cdn-cgi/trace}                   
 WGL_PROBE_URL=${WGL_PROBE_URL:-https://speed.cloudflare.com/__down?bytes=2000000}  # 试路：2MB，看大包能不能过
 WGL_SPEED_URL=${WGL_SPEED_URL:-https://speed.cloudflare.com/__down?bytes=25000000} # 测速：25MB
 WGL_WAIT=${WGL_WAIT:-25}                          # 等网关启动最多几秒
-WGL_RAW_URL=${WGL_RAW_URL:-https://raw.githubusercontent.com/imthnio/WireGuard/main/wg-luodi.sh}
+WGL_RAW_URL=${WGL_RAW_URL:-https://raw.githubusercontent.com/imthnio/wdsock/main/wg-luodi.sh}
 GH_MIRRORS=${GH_MIRRORS:-"https://v6.gh-proxy.org/ https://gh.llkk.cc/ https://ghproxy.net/"}
-SB_FALLBACK_VER="1.14.2"
+SB_FALLBACK_VER="1.14.10"
 
 STATE="$WGL_DIR/state"
 CONF="$WGL_DIR/wg.conf"
@@ -192,10 +192,10 @@ st_get() { # st_get <名字>
 }
 st_set() { # st_set <名字> <值>（值里只允许字母数字和 . : / _ - 空格）
   case "$2" in *[!A-Za-z0-9.:/_\ -]*) die "内部错误：状态值不合法：$1" ;; esac
-  mkdir -p "$WGL_DIR" && chmod 700 "$WGL_DIR"
+  mkdir -p "$WGL_DIR" && chmod 700 "$WGL_DIR" || die "无法保护状态目录"
   _sf="$STATE.tmp.$$"
-  { [ -f "$STATE" ] && grep -v "^$1=" "$STATE"; printf '%s=%s\n' "$1" "$2"; } > "$_sf" && mv -f "$_sf" "$STATE"
-  chmod 600 "$STATE"
+  { [ -f "$STATE" ] && grep -v "^$1=" "$STATE"; printf '%s=%s\n' "$1" "$2"; } > "$_sf" && mv -f "$_sf" "$STATE" || die "写入状态失败"
+  chmod 600 "$STATE" || die "无法保护状态文件"
 }
 installed() { [ -f "$STATE" ] && { [ -f "$CONF" ] || [ -n "$(_landing_names)" ]; }; }
 
@@ -269,8 +269,8 @@ _lst_set() { # _lst_set <落地> <名字> <值>（值里只允许字母数字和
   case "$3" in *[!A-Za-z0-9.:/_\ -]*) die "内部错误：状态值不合法：$2" ;; esac
   _ld=$(_landing_dir "$1"); mkdir -p "$_ld" && chmod 700 "$_ld"
   _sf="$_ld/state.tmp.$$"
-  { [ -f "$_ld/state" ] && grep -v "^$2=" "$_ld/state"; printf '%s=%s\n' "$2" "$3"; } > "$_sf" && mv -f "$_sf" "$_ld/state"
-  chmod 600 "$_ld/state"
+  { [ -f "$_ld/state" ] && grep -v "^$2=" "$_ld/state"; printf '%s=%s\n' "$2" "$3"; } > "$_sf" && mv -f "$_sf" "$_ld/state" || die "写入落地状态失败"
+  chmod 600 "$_ld/state" || die "无法保护落地状态"
 }
 # 读某个落地的状态：落地 state 里没有就读全局 state（老布局、或测试直接拼的状态）
 _lget() { # _lget <落地> <名字>
@@ -389,7 +389,7 @@ _landings_ports_text() {
 # 落地名字说成人话：“us、uk、sg”（老布局：老布局）
 _landings_names_text() {
   _ns=$(_landing_names)
-  if [ -n "$_ns" ]; then printf '%s' "$_ns" | tr ' ' '、'; else printf '老布局'; fi
+  if [ -n "$_ns" ]; then printf '%s' "$_ns" | sed 's/ /、/g'; else printf '老布局'; fi
 }
 # 解析命令里的落地参数：结果在 RL_LANDING。
 # 返回 0 = 定下来了（参数就是落地名；没给参数、只有一个落地时用那个；没落地时是老布局 ""）；
@@ -417,12 +417,13 @@ _pick_landing() { # _pick_landing <做什么，比如“加端口”>
 # 这些端口能不能用：已经属于别的落地的、或是任何落地的网关端口的，都不行
 _check_ports_free() { # _check_ports_free <除外落地> <端口…>
   _ex="$1"; shift
+  _reserved=$(_gateway_ports_all)
   for _p in "$@"; do
     _ow=$(_port_landing "$_p")
     if [ -n "$_ow" ] && [ "$_ow" != "$_ex" ]; then
       die "端口 $_p 已经在走落地 $_ow。先把它从那边去掉：wg-luodi del-port $_ow $_p"
     fi
-    case " $(_gateway_ports_all) " in *" $_p "*) die "端口 $_p 是本机网关自己在用的，不能当节点端口。" ;; esac
+    case " $_reserved " in *" $_p "*) die "端口 $_p 是本机网关自己在用的，不能当节点端口。" ;; esac
   done
 }
 # 老布局（一份 WireGuard 配置在 $WGL_DIR/wg.conf，端口、网关端口记在全局 state 里）
@@ -461,7 +462,7 @@ migrate_legacy() {
       if [ -x "$SB" ] && ! "$SB" check -c "$GW_JSON.new" >/dev/null 2>&1; then
         rm -f "$GW_JSON.new"; log "迁移后网关配置没通过检查，保留旧的 gw.json"
       else
-        mv -f "$GW_JSON.new" "$GW_JSON"; chmod 600 "$GW_JSON"
+        mv -f "$GW_JSON.new" "$GW_JSON" && chmod 600 "$GW_JSON" || die "无法写入网关配置"
       fi
     else
       rm -f "$GW_JSON.new"
@@ -656,7 +657,6 @@ detect_arch() {
 
 # 下载一个文件：curl 优先，没有就用 wget。
 _dl() { # _dl <网址> <保存到>
-  rm -f "$2"
   if _has curl; then
     _to 300 curl -fsSL --connect-timeout 10 --retry 2 -o "$2" "$1" 2>/dev/null && [ -s "$2" ] && return 0
   elif _has wget; then
@@ -684,6 +684,36 @@ _sha256() {
   fi
 }
 
+# 官方 Release 的固定摘要，供 jq 引导安装和无法访问 API 时使用。
+_pinned_sha() {
+  case "$1" in
+    jq-linux-amd64) echo b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f ;;
+    jq-linux-arm64) echo 8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309 ;;
+    jq-linux-armhf) echo 78458244fb546469b4042e9e07cf78714ef6848895eb9515df76b4eb0b1dc992 ;;
+    jq-linux-i386) echo ba996e8ce436973e2f39e2639405a37e8c81ba8c722b71c83996278ad0af16dd ;;
+    jq-linux-riscv64) echo a96e5a78a7b2c5a0575bc2a10dda4b20d84efd8c02c8806539ee5f5e57603e8d ;;
+    jq-linux-s390x) echo 42b3306c786e3352e3097b8aa03ca0e5631bdc7a6bf133bb8ddd9e4b148d20c8 ;;
+    sing-box-1.14.10-linux-386-musl.tar.gz) echo 8f6f99be4fe868b5a247ae9620f8caa35c5ccf622247478d8bad011ed55a1d25 ;;
+    sing-box-1.14.10-linux-386.tar.gz) echo 39051cf7d85e3aef7014da400f612a0ead7d953250b73864cf7686a4040dacbd ;;
+    sing-box-1.14.10-linux-amd64-musl.tar.gz) echo 24a403542634e41096e485a3ecf771a536a809450d31fe1794d41eba38ea4182 ;;
+    sing-box-1.14.10-linux-amd64.tar.gz) echo 735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef ;;
+    sing-box-1.14.10-linux-arm64-musl.tar.gz) echo a7d6e6d3a77e572735994a3dda96a48f60b454463d2b03a6fa65bf783e3726a1 ;;
+    sing-box-1.14.10-linux-arm64.tar.gz) echo 93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578 ;;
+    sing-box-1.14.10-linux-armv7-musl.tar.gz) echo a04db1c769cb57dbde918aa4718ef251ea6bc54870f8f2bb7e8f4b467ff0f7a0 ;;
+    sing-box-1.14.10-linux-armv7.tar.gz) echo 5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f ;;
+    sing-box-1.14.10-linux-riscv64-musl.tar.gz) echo 1c3e0a75e621b824e54edb39b2b11398f3c6e6e25b1f1547781ba58c8f857b9b ;;
+    sing-box-1.14.10-linux-riscv64.tar.gz) echo b1d16d658fd1f22fd25953e13e73a8a6ad10242ff79f47b58c33c5cd5b8d0eab ;;
+    sing-box-1.14.10-linux-s390x.tar.gz) echo 4a6feeadac34ffe6efd7a2c5977860f3fd560cf228ed3ec9a9238792823d6abe ;;
+    *) return 1 ;;
+  esac
+}
+
+_sb_digest() {
+  printf '%s' "$2" | "$JQ" -r --arg file "$1" '
+    .assets[]? | select(.name == $file) | .digest // empty
+    | select(test("^sha256:[a-fA-F0-9]{64}$")) | .[7:] | ascii_downcase' 2>/dev/null
+}
+
 ensure_tools() {
   step "[准备] 检查需要的小工具"
   _need=""
@@ -709,9 +739,13 @@ ensure_tools() {
       detect_arch
       [ -n "$JQ_ARCH" ] || die "不认识这台机器的 CPU 架构（$(uname -m)），装不了 jq。"
       mkdir -p "$WGL_LIB"
-      _gh_dl "https://github.com/jqlang/jq/releases/latest/download/jq-linux-${JQ_ARCH}" "$WGL_LIB/jq" \
-        || die "jq 下载失败。请先手动装上 jq（比如 apk add jq / apt install jq）再运行本脚本。"
-      chmod 755 "$WGL_LIB/jq"
+      _jqfile="jq-linux-$JQ_ARCH"
+      _jqtmp=$(mktemp "$WGL_LIB/.jq.XXXXXX") || die "无法暂存 jq"
+      if ! _gh_dl "https://github.com/jqlang/jq/releases/download/jq-1.8.2/$_jqfile" "$_jqtmp" ||
+         ! _expected=$(_pinned_sha "$_jqfile") || [ "$(_sha256 "$_jqtmp")" != "$_expected" ] ||
+         ! chmod 755 "$_jqtmp" || ! mv -f "$_jqtmp" "$WGL_LIB/jq"; then
+        rm -f "$_jqtmp"; die "jq 下载、SHA256 校验或安装失败。请用系统包管理器安装 jq。"
+      fi
       "$WGL_LIB/jq" -n 1 >/dev/null 2>&1 || die "下载的 jq 跑不起来。请手动装上 jq 再运行本脚本。"
       JQ="$WGL_LIB/jq"
     fi
@@ -751,23 +785,16 @@ _sb_fetch() { # _sb_fetch <版本> <包类型，如 amd64-musl> <发布接口内
   if ! _gh_dl "https://github.com/SagerNet/sing-box/releases/download/v$1/${_asset}" "$_tmp/sb.tgz"; then
     rm -rf "$_tmp"; warn "这个包没下载下来：${_asset}"; return 1
   fi
-  # GitHub 的发布接口会给每个文件附上 sha256（digest），拿到了就核对
-  _want=$(printf '%s' "$3" | tr ',{}' '\n\n\n' | awk -v a="\"${_asset}\"" '
-      index($0, "\"name\"") { hit = (index($0, a) > 0); next }
-      hit && index($0, "\"digest\"") && index($0, "sha256:") { sub(/.*sha256:/, ""); gsub(/[^0-9A-Fa-f].*/, ""); if (length($0) == 64) print tolower($0); exit }')
-  if [ -n "$_want" ]; then
-    _have=$(_sha256 "$_tmp/sb.tgz")
-    if [ -n "$_have" ] && [ "$_have" != "$_want" ]; then
-      rm -rf "$_tmp"; die "下载的 sing-box 和官方校验值对不上，已删除，不安装。请稍后重试。"
-    fi
-    info "SHA256 校验通过"
-  else
-    warn "没拿到官方校验值，改为只检查程序能不能运行"
+  _want=$(_sb_digest "$_asset" "$3")
+  [ -n "$_want" ] || _want=$(_pinned_sha "$_asset")
+  if [ -z "$_want" ] || [ "$(_sha256 "$_tmp/sb.tgz")" != "$_want" ]; then
+    rm -rf "$_tmp"; warn "无法确认 $_asset 的官方 SHA256，拒绝安装。"; return 1
   fi
+  info "SHA256 校验通过"
   tar -xzf "$_tmp/sb.tgz" -C "$_tmp" 2>/dev/null || { rm -rf "$_tmp"; warn "安装包解压失败：${_asset}"; return 1; }
   _bin=$(find "$_tmp" -type f -name sing-box | head -n 1)
   [ -n "$_bin" ] || { rm -rf "$_tmp"; warn "安装包里没找到 sing-box：${_asset}"; return 1; }
-  mv -f "$_bin" "$SB.new" && chmod 755 "$SB.new"
+  chmod 755 "$_bin" && mv -f "$_bin" "$SB.new" || { rm -rf "$_tmp"; return 1; }
   rm -rf "$_tmp"
   if ! _sb_ver_ok "$SB.new"; then
     rm -f "$SB.new"; warn "这个包在本机跑不起来（多半是系统 C 库不匹配），换另一个包试试"; return 1
@@ -809,7 +836,7 @@ ensure_singbox() {
   for _c in /usr/local/bin/sing-box /usr/bin/sing-box "$(command -v sing-box 2>/dev/null)"; do
     [ -n "$_c" ] && [ -x "$_c" ] || continue
     if _sb_ver_ok "$_c" && [ "${WGL_UPDATE_SB:-0}" != 1 ]; then
-      cp -f "$_c" "$SB.new" && chmod 755 "$SB.new" && mv -f "$SB.new" "$SB"
+      cp -f "$_c" "$SB.new" && chmod 755 "$SB.new" && mv -f "$SB.new" "$SB" || die "无法复制 sing-box"
       info "复制了机器上已有的 sing-box：$("$SB" version | head -n 1)"
       return 0
     fi
@@ -820,7 +847,7 @@ ensure_singbox() {
   _ver=$(_sb_latest_ver "$_api")
   case "$_ver" in ''|*[!0-9.]*) _ver="$SB_FALLBACK_VER"; _api="" ;; esac
   _sb_get "$_ver" "$_api" || die "sing-box 下载失败，或下载的程序在这台机器上跑不起来（C 库不匹配）。请把上面的提示发出来。"
-  mv -f "$SB.new" "$SB"
+  mv -f "$SB.new" "$SB" || die "无法安装 sing-box"
   info "sing-box 装好了：$("$SB" version | head -n 1)"
 }
 
@@ -828,7 +855,7 @@ ensure_singbox() {
 # 支持 Windows 换行（CRLF）、前后空格、大小写不同的写法（PrivateKey / privatekey）。
 # 只用第一个 [Peer]。检查必填项：PrivateKey、Address、PublicKey、Endpoint、AllowedIPs。
 _is_socks5_uri() {
-  case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
+  case "$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
     socks5://*|socks5h://*|socks://*) return 0 ;;
     *) return 1 ;;
   esac
@@ -836,7 +863,7 @@ _is_socks5_uri() {
 _url_decode() {
   case "$1" in
     *%[0-9A-Fa-f][0-9A-Fa-f]*)
-      printf '%s' "$1" | awk 'BEGIN { hex = "0123456789abcdef" }
+      printf '%s' "$1" | LC_ALL=C awk 'BEGIN { hex = "0123456789abcdef" }
         {
           if (NR > 1) printf "\n"
           s = $0; out = ""; i = 1; n = length(s)
@@ -860,6 +887,9 @@ _url_decode() {
 
 _parse_socks5() { # _parse_socks5 <单行链接>：解析 socks5://[user[:pass]@]host:port[#备注]
   _s5_rest="${1#*://}"
+  if printf '%s' "$_s5_rest" | grep -Eiq '%(0[0-9a-f]|1[0-9a-f]|7f)|[[:cntrl:]]'; then
+    PARSE_ERR="SOCKS5 链接不能包含控制字符"; return 1
+  fi
   case "$_s5_rest" in
     *'#'*) S5_NAME=$(_url_decode "${_s5_rest#*#}"); _s5_rest="${_s5_rest%%#*}" ;;
     *) S5_NAME="" ;;
@@ -878,7 +908,8 @@ _parse_socks5() { # _parse_socks5 <单行链接>：解析 socks5://[user[:pass]@
   esac
   [ -n "$_s5_hp" ] || { PARSE_ERR="SOCKS5 链接缺少地址和端口，格式如 socks5://用户:密码@地址:端口"; return 1; }
   case "$_s5_hp" in
-    \[*\]:*) WG_EP_HOST=${_s5_hp#\[}; WG_EP_HOST=${WG_EP_HOST%%\]*}; WG_EP_PORT=${_s5_hp##*\]:} ;;
+    \[*\]:*) WG_EP_HOST=${_s5_hp#\[}; WG_EP_HOST=${WG_EP_HOST%%\]*}; WG_EP_PORT=${_s5_hp##*\]:}
+      [ "[$WG_EP_HOST]:$WG_EP_PORT" = "$_s5_hp" ] && _is_ip6 "$WG_EP_HOST" || { PARSE_ERR="IPv6 地址格式不对"; return 1; } ;;
     *:*:*) PARSE_ERR="SOCKS5 地址是 IPv6 时要加方括号，比如 socks5://[2001:db8::1]:1080，现在是 $_s5_hp"; return 1 ;;
     *:*) WG_EP_HOST=${_s5_hp%:*}; WG_EP_PORT=${_s5_hp##*:} ;;
     *) PARSE_ERR="SOCKS5 链接缺少端口，格式如 socks5://用户:密码@地址:端口，现在是 $_s5_hp"; return 1 ;;
@@ -887,6 +918,7 @@ _parse_socks5() { # _parse_socks5 <单行链接>：解析 socks5://[user[:pass]@
   WG_EP_PORT=$(printf '%s' "$WG_EP_PORT" | sed 's/^0*//')
   if _is_ip4 "$WG_EP_HOST"; then WG_EP_KIND=4
   elif _is_ip6 "$WG_EP_HOST"; then WG_EP_KIND=6
+  elif printf '%s' "$WG_EP_HOST" | grep -Eq '^[0-9.]+$'; then PARSE_ERR="IPv4 地址无效"; return 1
   elif printf '%s' "$WG_EP_HOST" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'; then WG_EP_KIND=name
   else PARSE_ERR="SOCKS5 的地址 $WG_EP_HOST 不对（IPv6 地址要用方括号，比如 [2001:db8::1]:1080）。"; return 1
   fi
@@ -958,14 +990,15 @@ parse_conf() { # parse_conf <文件>：自动识别 WireGuard 配置或 SOCKS5 �
   WG_ADDR4=""; WG_ADDR6=""
   for _a in $(printf '%s' "$WG_ADDR" | tr ',' ' '); do
     _ip=${_a%%/*}
-    if _is_ip4 "$_ip"; then WG_ADDR4="$WG_ADDR4 $_a"
-    elif _is_ip6 "$_ip"; then WG_ADDR6="$WG_ADDR6 $_a"
+    if _is_ip4 "$_ip" && _cidr_ok "$_a" 32; then WG_ADDR4="$WG_ADDR4 $_a"
+    elif _is_ip6 "$_ip" && _cidr_ok "$_a" 128; then WG_ADDR6="$WG_ADDR6 $_a"
     else PARSE_ERR="Address 里的 $_a 不是正确的 IP。"; return 1
     fi
   done
   [ -n "$WG_EP" ] || { PARSE_ERR="[Peer] 里缺少 Endpoint（落地机的地址:端口）。"; return 1; }
   case "$WG_EP" in
-    \[*\]:*) WG_EP_HOST=${WG_EP#\[}; WG_EP_HOST=${WG_EP_HOST%%\]*}; WG_EP_PORT=${WG_EP##*\]:} ;;
+    \[*\]:*) WG_EP_HOST=${WG_EP#\[}; WG_EP_HOST=${WG_EP_HOST%%\]*}; WG_EP_PORT=${WG_EP##*\]:}
+      [ "[$WG_EP_HOST]:$WG_EP_PORT" = "$WG_EP" ] && _is_ip6 "$WG_EP_HOST" || { PARSE_ERR="IPv6 地址格式不对"; return 1; } ;;
     *:*:*) PARSE_ERR="Endpoint 是 IPv6 地址时要加方括号，比如 [2001:db8::1]:51820，现在是 $WG_EP"; return 1 ;;
     *:*) WG_EP_HOST=${WG_EP%:*}; WG_EP_PORT=${WG_EP##*:} ;;
     *) PARSE_ERR="Endpoint 要写成“地址:端口”，现在是 $WG_EP"; return 1 ;;
@@ -974,6 +1007,7 @@ parse_conf() { # parse_conf <文件>：自动识别 WireGuard 配置或 SOCKS5 �
   WG_EP_PORT=$(printf '%s' "$WG_EP_PORT" | sed 's/^0*//')
   if _is_ip4 "$WG_EP_HOST"; then WG_EP_KIND=4
   elif _is_ip6 "$WG_EP_HOST"; then WG_EP_KIND=6
+  elif printf '%s' "$WG_EP_HOST" | grep -Eq '^[0-9.]+$'; then PARSE_ERR="IPv4 地址无效"; return 1
   elif printf '%s' "$WG_EP_HOST" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'; then WG_EP_KIND=name
   else PARSE_ERR="Endpoint 的地址 $WG_EP_HOST 不对（IPv6 地址要用方括号，比如 [2001:db8::1]:51820）。"; return 1
   fi
@@ -982,7 +1016,7 @@ parse_conf() { # parse_conf <文件>：自动识别 WireGuard 配置或 SOCKS5 �
   for _a in $(printf '%s' "$WG_ALLOWED" | tr ',' ' '); do
     case "$_a" in 0.0.0.0/0) _al4=1 ;; ::/0) _al6=1 ;; esac
     _ip=${_a%%/*}
-    _is_ip4 "$_ip" || _is_ip6 "$_ip" || { PARSE_ERR="AllowedIPs 里的 $_a 不对。"; return 1; }
+    { _is_ip4 "$_ip" && _cidr_ok "$_a" 32; } || { _is_ip6 "$_ip" && _cidr_ok "$_a" 128; } || { PARSE_ERR="AllowedIPs 里的 $_a 不对。"; return 1; }
   done
   # 能当落地用，必须“所有流量都进隧道”：AllowedIPs 至少要有 0.0.0.0/0 或 ::/0
   WG_HAS4=0; WG_HAS6=0
@@ -995,7 +1029,7 @@ parse_conf() { # parse_conf <文件>：自动识别 WireGuard 配置或 SOCKS5 �
   case "$WG_MTU" in ''|*[!0-9]*) WG_MTU="" ;; esac
   if [ -n "$WG_MTU" ] && { [ "$WG_MTU" -lt 1280 ] || [ "$WG_MTU" -gt 9000 ]; }; then WG_MTU=""; fi
   case "$WG_KA" in ''|*[!0-9]*) WG_KA=25 ;; esac
-  [ "$WG_KA" -eq 0 ] && WG_KA=25
+  case "$WG_KA" in 0) WG_KA=25 ;; *) _port_ok "$WG_KA" || { PARSE_ERR="PersistentKeepalive 超出范围"; return 1; } ;; esac
   # DNS：选第一个能用的。只有 IPv4 隧道时选 IPv4 的 DNS；没写就用 1.1.1.1。
   WG_DNS1=""
   for _d in $(printf '%s' "$WG_DNS" | tr ',' ' '); do
@@ -1018,7 +1052,27 @@ _is_ip4() {
 }
 _is_ip6() {
   case "$1" in *:*:*) ;; *) return 1 ;; esac
-  printf '%s' "$1" | grep -Eq '^[0-9A-Fa-f:.]+$'
+  case "$1" in *.*) _is_ip4 "${1##*:}" || return 1 ;; esac
+  printf '%s\n' "$1" | awk '
+    {
+      sub(/:[0-9.]*\.[0-9.]+$/, ":0:0")
+      if ($0 ~ /:::|[^a-fA-F0-9:]/ || $0 ~ /^:[^:]/ || $0 ~ /[^:]:$/) exit 1
+      compressed = gsub(/::/, ":")
+      n = split($0, groups, ":"); count = 0
+      for (i=1; i<=n; i++) {
+        if (length(groups[i]) > 4) exit 1
+        if (length(groups[i])) count++
+      }
+      exit !(compressed == 1 ? count < 8 : compressed == 0 && count == 8)
+    }'
+}
+_cidr_ok() {
+  case "$1" in
+    */*) _bits=${1#*/}
+         case "$_bits" in ''|*[!0-9]*) return 1 ;; esac
+         [ "${#_bits}" -le 3 ] && [ "$_bits" -le "$2" ] ;;
+    *) return 0 ;;
+  esac
 }
 _port_ok() {
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
@@ -1037,7 +1091,7 @@ _cidr_list() { # _cidr_list "a,b" -> 空格分隔
 # 只有 [Interface] 和 [Peer] 的必填项都出现之后，空行才算“粘贴完了”。
 # 也可以直接输入一个文件路径（比如 /root/wg0.conf）。
 read_conf_paste() { # read_conf_paste <保存到>
-  _out="$1"; : > "$_out"; chmod 600 "$_out"
+  _out="$1"; : > "$_out" && chmod 600 "$_out" || return 1
   tty_fix
   _f_i=0; _f_pk=0; _f_p=0; _f_pub=0; _f_ep=0; _f_al=0; _n=0
   while _readline _l || [ -n "$_l" ]; do
@@ -1060,7 +1114,7 @@ read_conf_paste() { # read_conf_paste <保存到>
     fi
     _n=$((_n + 1))
     printf '%s\n' "$_l" >> "$_out"
-    _tl=$(printf '%s' "$_t" | tr 'A-Z' 'a-z' | tr -d ' \t')
+    _tl=$(printf '%s' "$_t" | LC_ALL=C tr '[:upper:]' '[:lower:]' | tr -d ' \t')
     case "$_tl" in
       "[interface]") _f_i=1 ;;
       "[peer]") _f_p=1 ;;
@@ -1113,6 +1167,7 @@ get_conf() { # get_conf <保存到>
 # 端口可以一次填好几个，用空格或逗号隔开；也可以写一小段范围，比如 50000-50010。
 parse_ports() { # parse_ports "输入" -> PORTS_OUT（空格分隔、去重、从小到大）；失败返回 1，原因在 PARSE_ERR
   PARSE_ERR=""; PORTS_OUT=""
+  case "$1" in *[!0-9,，、；\;/[:space:]-]*) PARSE_ERR="端口包含非法字符"; return 1 ;; esac
   _list=""
   for _t in $(printf '%s' "$1" | sed 's/，/ /g; s/、/ /g; s/；/ /g' | tr ',;/' '   '); do
     case "$_t" in
@@ -1120,7 +1175,7 @@ parse_ports() { # parse_ports "输入" -> PORTS_OUT（空格分隔、去重、�
         _a=$(printf '%s' "${_t%-*}" | sed 's/^0*//'); _b=$(printf '%s' "${_t#*-}" | sed 's/^0*//')
         _port_ok "$_a" && _port_ok "$_b" || { PARSE_ERR="$_t 不是正确的端口范围"; return 1; }
         [ "$_a" -le "$_b" ] || { PARSE_ERR="$_t 前面的数要比后面的小"; return 1; }
-        [ $((_b - _a)) -le 200 ] || { PARSE_ERR="$_t 范围太大（一次最多 200 个端口）"; return 1; }
+        [ $((_b - _a)) -lt 200 ] || { PARSE_ERR="$_t 范围太大（一次最多 200 个端口）"; return 1; }
         _i=$_a; while [ "$_i" -le "$_b" ]; do _list="$_list $_i"; _i=$((_i + 1)); done ;;
       *)
         _n0=$(printf '%s' "$_t" | sed 's/^0*//')
@@ -1139,14 +1194,14 @@ get_ports() { # get_ports [默认端口]：WG_PORTS 环境变量优先；否则�
   fi
   _can_ask || die "现在不是交互终端，又没有给 WG_PORTS。"
   say ""
-  say "请输入你要用来搭节点的端口。之后你自己在这些端口上搭节点，节点会自动走 WireGuard。"
+  say "请输入你要用来搭节点的端口。之后你自己在这些端口上搭节点，节点会自动走指定落地。"
   _def=${1:-}
   while :; do
     ask "要设置的端口是？可以填多个，用空格隔开（例如 45192 50000）" "$_def"
     if parse_ports "$ANS"; then PORTS="$PORTS_OUT"; break; fi
     err "$PARSE_ERR，请重新输入。"
   done
-  info "走 WireGuard 的端口：$PORTS"
+  info "走落地的端口：$PORTS"
 }
 
 # ---------- 12. 找到这台服务器上的节点 ----------
@@ -1163,7 +1218,7 @@ _svc_of_pid() { # _svc_of_pid <pid> -> "systemd 单元名" 或 "openrc 名字" �
 }
 _svc_of_cfg() { # _svc_of_cfg <配置路径> -> 在服务文件里找引用了这个配置的服务
   if [ "$INIT" = systemd ]; then
-    for _f in /etc/systemd/system/*.service /lib/systemd/system/*.service /usr/lib/systemd/system/*.service; do
+    for _f in "$WGL_SD"/*.service /lib/systemd/system/*.service /usr/lib/systemd/system/*.service; do
       [ -f "$_f" ] && grep -qF "$1" "$_f" 2>/dev/null && { echo "systemd $(basename "$_f")"; return; }
     done
   elif [ "$INIT" = openrc ]; then
@@ -1176,6 +1231,17 @@ _svc_of_cfg() { # _svc_of_cfg <配置路径> -> 在服务文件里找引用了�
 _is_panel_path() { # 面板（x-ui、3x-ui、s-ui、marzban、hiddify…）每次启动会重新生成配置，改了也白改
   case "$1" in *x-ui*|*s-ui*|*marzban*|*hiddify*|*v2board*|*xrayr*|*XrayR*|*v2bx*|*V2bX*) return 0 ;; esac
   return 1
+}
+
+# 进程名和启动参数不能证明程序可信。仅接纳 root 控制的可执行文件和配置路径。
+_trusted_path() {
+  _path=$(readlink -f "$1") || return 1
+  [ "$_path" = "$1" ] || return 1
+  while [ -n "$_path" ]; do
+    _perm=$(stat -c '%u:%a' "$_path" 2>/dev/null) || return 1
+    case "$_perm" in 0:*[2367]?|0:*[2367]) return 1 ;; 0:*) ;; *) return 1 ;; esac
+    _path=${_path%/*}
+  done
 }
 
 discover_nodes() {
@@ -1215,6 +1281,7 @@ discover_nodes() {
     case "$_base" in
       xray*) _k=xray ;; sing-box*) _k=sing-box ;; hysteria*) _k=hysteria ;; *) continue ;;
     esac
+    _trusted_path "$_exe" || continue
     _args=$(tr '\0' '\n' < "$_pd/cmdline" 2>/dev/null)
     printf '%s' "$_args" | grep -qF "$WGL_DIR" && continue        # 我们自己的网关
     printf '%s' "$_args" | grep -q 'wgl-test' && continue          # 测出口时临时起的客户端
@@ -1228,6 +1295,7 @@ discover_nodes() {
     case "$_cfg" in /*) ;; *) _cfg="$(readlink "$_pd/cwd" 2>/dev/null)/$_cfg" ;; esac
     case "$_seen" in *" $_cfg "*) continue ;; esac
     [ -f "$_cfg" ] || continue
+    _trusted_path "$_cfg" || continue
     if [ "$_k" = hysteria ]; then case "$_cfg" in *.yaml|*.yml) ;; *) continue ;; esac
     else case "$_cfg" in *.json) ;; *) continue ;; esac
     fi
@@ -1366,7 +1434,6 @@ kernel_probe() { # 能建 WireGuard 网卡返回 0，原因写在 KPROBE_ERR
   fi
   _has wg || { KPROBE_ERR="装不上 wg 命令（wireguard-tools）"; return 1; }
   _has modprobe && modprobe wireguard >/dev/null 2>&1
-  ip link del dev wgl-probe0 >/dev/null 2>&1
   if ip link add dev wgl-probe0 type wireguard >/dev/null 2>&1; then
     ip link del dev wgl-probe0 >/dev/null 2>&1
     return 0
@@ -1504,20 +1571,19 @@ _gw_landing_json() { # _gw_landing_json <名字>
   case "$_sp" in ''|*[!0-9]*) return 1 ;; esac
   case "$_dp" in ''|*[!0-9]*) return 1 ;; esac
   if [ "$_kind" = socks5 ]; then _mtu=1408; else _mtu=$(wg_mtu); fi
-  "$JQ" -nc \
+  WGL_PRIV="$WG_PRIV" WGL_PSK="$WG_PSK" WGL_S5U="$S5_USER" WGL_S5P="$S5_PASS" "$JQ" -nc \
     --arg kind "$_kind" --arg name "$1" --arg iface "$(_landing_iface "$1")" --argjson mark "$(_landing_mark "$1")" \
     --arg wtag "$_wtag" --arg stag "$_stag" --arg dtag "$_dtag" --arg ntag "$_ntag" \
-    --arg priv "$WG_PRIV" --arg pub "$WG_PUB" --arg psk "$WG_PSK" \
+    --arg pub "$WG_PUB" \
     --arg host "$WG_EP_HOST" --argjson port "$WG_EP_PORT" \
     --arg addrs "$(_cidr_list "$WG_ADDR")" --arg allowed "$(_cidr_list "$WG_ALLOWED")" \
     --argjson mtu "$_mtu" --argjson ka "${WG_KA:-25}" \
     --arg dns "$WG_DNS1" --arg strat "$WG_STRAT" --arg epstrat "$EP_STRAT" \
-    --arg s5u "$S5_USER" --arg s5p "$S5_PASS" \
     --argjson sp "$_sp" --argjson dp "$_dp" \
     '{kind: $kind, name: $name, iface: $iface, mark: $mark, wtag: $wtag, stag: $stag, dtag: $dtag, ntag: $ntag,
-      priv: $priv, pub: $pub, psk: $psk, host: $host, port: $port, addrs: $addrs, allowed: $allowed,
+      priv: env.WGL_PRIV, pub: $pub, psk: env.WGL_PSK, host: $host, port: $port, addrs: $addrs, allowed: $allowed,
       mtu: $mtu, ka: $ka, dns: $dns, strat: $strat, epstrat: $epstrat,
-      s5_user: $s5u, s5_pass: $s5p, socks_port: $sp, dns_port: $dp}'
+      s5_user: env.WGL_S5U, s5_pass: env.WGL_S5P, socks_port: $sp, dns_port: $dp}'
 }
 
 write_gw_json() { # write_gw_json <输出文件>
@@ -1544,9 +1610,9 @@ write_gw_json() { # write_gw_json <输出文件>
   #   - SOCKS5 落地：socks 出站（s5-<名字>），直接把域名交给上游 SOCKS5 解析（不泄露 DNS，也兼容不支持 UDP 的代理）
   # 各一个 SOCKS 入站（socks-<名字>）和 DNS 入站（dns-<名字>），路由按入站 tag 分流到对应出口；
   # 每个落地用各自的 DNS 和 IP 策略解析目标域名，避免第 2 个落地走第 1 个落地的 DNS 或用错地址族。
-  "$JQ" -n \
-    --arg mode "$MODE" --argjson landings "$_ld" \
-    --arg su "$(st_get SOCKS_USER)" --arg spw "$(st_get SOCKS_PASS)" '
+  printf '%s' "$_ld" | WGL_SU="$(st_get SOCKS_USER)" WGL_SPW="$(st_get SOCKS_PASS)" \
+    "$JQ" --arg mode "$MODE" '
+    . as $landings | env.WGL_SU as $su | env.WGL_SPW as $spw |
     def words: split(" ") | map(select(length > 0));
     def need_local: ($mode != "kernel") or any($landings[]; .kind == "socks5");
     def wg_obs: if $mode == "kernel" then
@@ -1627,12 +1693,12 @@ load_all() {
   PORTS=$(_all_ports)
   if [ -n "$LANDINGS" ]; then
     LND=${LANDINGS%% *}
-    _lnd_load "$LND" || die "保存的 WireGuard 配置坏了：$PARSE_ERR 请用 wg-luodi set-conf 换一份。"
+    _lnd_load "$LND" || die "保存的落地配置坏了：$PARSE_ERR 请用 wg-luodi set-conf 换一份。"
   else
     # 还没迁移的老布局（比如 state 不全、没法迁）：按以前的样子读
     LND=""
     PORTS=$(st_get PORTS)
-    parse_conf "$CONF" || die "保存的 WireGuard 配置坏了：$PARSE_ERR 请用 wg-luodi set-conf 换一份。"
+    parse_conf "$CONF" || die "保存的落地配置坏了：$PARSE_ERR 请用 wg-luodi set-conf 换一份。"
     EP_FAM=$(st_get EP_FAM)
     [ "$EP_FAM" = 6 ] && EP_STRAT=ipv6_only || EP_STRAT=ipv4_only
   fi
@@ -1660,39 +1726,42 @@ _wg_setconf_file() { # _wg_setconf_file <落地> <标记|off>：先读该落地�
 # IPv4 和 IPv6 各一份：隧道支持这种 IP，专用表里就是“全部走该落地的网卡”；
 # 隧道不支持（比如落地只给了 IPv4），专用表里就是“此路不通”（unreachable），
 # 让带标记的包马上失败，绝不会从服务器自己的 IP 偷偷出去。没带标记的包（SSH、节点回给客户端的包）完全不受影响。
-_rules_add() { # _rules_add [落地]
-  _lnd_load "${1:-}" || return 1
-  _iface=$(_landing_iface "$LND"); _mark=$(_landing_mark "$LND")
-  _table=$(_landing_table "$LND"); _pref=$(_landing_pref "$LND")
-  for _f in 4 6; do
-    if [ "$_f" = 4 ]; then _on="$WG_HAS4"; else _on="$WG_HAS6"; fi
-    if [ "$_on" = 1 ]; then
-      ip -$_f route replace default dev "$_iface" table "$_table" 2>/dev/null
-    else
-      ip -$_f route replace unreachable default table "$_table" 2>/dev/null
-    fi
-    while ip -$_f rule del fwmark "$_mark" lookup "$_table" pref "$_pref" 2>/dev/null; do :; done
-    ip -$_f rule add fwmark "$_mark" lookup "$_table" pref "$_pref" 2>/dev/null
-  done
-  return 0
+_rule_present() { # 地址族、标记、表、优先级，不能把 518880 当成 51888
+  ip -"$1" rule show 2>/dev/null | awk -v p="$4:" -v m="$2" -v h="$(printf '0x%x' "$2")" -v t="$3" '
+    $1==p && $2=="from" && $3=="all" && $4=="fwmark" && ($5==m || $5==h) && $6=="lookup" && $7==t { ok=1 }
+    END { exit !ok }'
 }
 
-# 不打断流量地把专用路由补齐：路由用 replace（原地替换），规则只在缺的时候才加。
-# 更新时网关不重启，就用它代替“删了重建”。
-_rules_sync() { # _rules_sync [落地]
+# 新建网卡写入归属标识。升级前的旧网卡需同时匹配 WG、路由和策略规则。
+_owned_link() {
+  _oi=$(_landing_iface "$1")
+  case "$(_landing_table "$1")" in 0|253|254|255) return 1 ;; esac
+  ip link show dev "$_oi" >/dev/null 2>&1 || return 1
+  if ip -o link show dev "$_oi" 2>/dev/null | grep -Eq ' alias wg-luodi-managed([[:space:]\\]|$)'; then return 0; fi
+  wg show "$_oi" public-key >/dev/null 2>&1 || return 1
+  for _of in 4 6; do
+    _rule_present "$_of" "$(_landing_mark "$1")" "$(_landing_table "$1")" "$(_landing_pref "$1")" || continue
+    ip -"$_of" route show table "$(_landing_table "$1")" 2>/dev/null |
+      awk -v dev="$_oi" '$1=="default" && $2=="dev" && $3==dev { ok=1 } END { exit !ok }' && return 0
+  done
+  return 1
+}
+
+_rules_sync() {
   _lnd_load "${1:-}" || return 1
   [ "$LANDING_TYPE" = socks5 ] && return 0
   _iface=$(_landing_iface "$LND"); _mark=$(_landing_mark "$LND")
+  case "$(_landing_table "$LND")" in 0|253|254|255) return 1 ;; esac
   _table=$(_landing_table "$LND"); _pref=$(_landing_pref "$LND")
   for _f in 4 6; do
     if [ "$_f" = 4 ]; then _on="$WG_HAS4"; else _on="$WG_HAS6"; fi
     if [ "$_on" = 1 ]; then
-      ip -$_f route replace default dev "$_iface" table "$_table" 2>/dev/null
+      ip -$_f route replace default dev "$_iface" table "$_table" || return 1
     else
-      ip -$_f route replace unreachable default table "$_table" 2>/dev/null
+      ip -$_f route replace unreachable default table "$_table" 2>/dev/null || continue
     fi
-    ip -$_f rule show 2>/dev/null | grep -q "lookup $_table" \
-      || ip -$_f rule add fwmark "$_mark" lookup "$_table" pref "$_pref" 2>/dev/null
+    _rule_present "$_f" "$_mark" "$_table" "$_pref" ||
+      ip -$_f rule add fwmark "$_mark" lookup "$_table" pref "$_pref" || return 1
   done
   return 0
 }
@@ -1700,7 +1769,7 @@ _rules_sync() { # _rules_sync [落地]
 # WireGuard 自己连落地机的包（加密后的 UDP）打一个标记，让它从服务器自己的网卡直接出去。
 # 服务器上要是装了 L2TP / WARP 之类“全局出口”（策略路由把所有流量拉走，有的还用防火墙封住直连），
 # WireGuard 的包会被拉进它们，MTU 变小、多绕一层。所以建网卡时先试：
-#   ① 该落地自己的标记（第一个落地是 51889，往后每个落地加 1）+ 一条“带它的查主路由表”的规则
+#   ① 该落地自己的标记（第一个落地是 51889，往后每个落地加 2）+ 一条“带它的查主路由表”的规则
 #      （优先级 5189，排在它们前面）；
 #      服务器装了 L2TP-VPS 时改用它专门留给别的程序直连的标记 0x24682（它的防火墙只放行这个，本脚本的标记一定被拦）；
 #   ② 都不行：不打标记，走服务器默认的路（和以前一样），MTU 按那条路自动调小。
@@ -1720,9 +1789,8 @@ _ep_rule_sync() { # _ep_rule_sync [落地]：补上“带该落地标记的包�
   _has ip || return 0
   _em=$(_landing_epmark "${1:-}")
   _ep=$(_landing_eppref "${1:-}")
-  _hex=$(printf '%x' "$_em")
   for _f in 4 6; do
-    ip -$_f rule show 2>/dev/null | grep -q "fwmark 0x$_hex lookup main" \
+    _rule_present "$_f" "$_em" main "$_ep" \
       || ip -$_f rule add fwmark "$_em" lookup main pref "$_ep" 2>/dev/null
   done
   return 0
@@ -1738,7 +1806,7 @@ _ep_rule_del() { # _ep_rule_del [落地]
 # 要试的标记。装了 L2TP-VPS 的服务器只试它的直连标记 0x24682（十进制 149122）：
 # 它的路由规则 8906 一直都在、防火墙放行带这个标记的包；本脚本的标记会被它的断线保护拦下，白等 8 秒。
 _ep_cands() {
-  if [ -f "$WGL_L2TP_DIR/v2-owned" ] && ip -"${EP_FAM:-4}" rule show pref 8906 2>/dev/null | grep -q 'fwmark 0x24682 lookup main'; then
+  if _l2tp_active && ip -"${EP_FAM:-4}" rule show pref 8906 2>/dev/null | grep -q 'fwmark 0x24682 lookup main'; then
     echo 149122
   else
     echo "$(_landing_epmark "$LND")"
@@ -1777,7 +1845,7 @@ _mtu_probe() { # _mtu_probe [落地]
 _wg_load() { # _wg_load <落地> <标记|off>
   mkdir -p "$WGL_WGDIR" && chmod 700 "$WGL_WGDIR"
   _sc="$WGL_WGDIR/$(_landing_iface "$1")-setconf.conf"
-  _wg_setconf_file "$1" "$2" > "$_sc"; chmod 600 "$_sc"
+  _wg_setconf_file "$1" "$2" > "$_sc" && chmod 600 "$_sc" || { rm -f "$_sc"; return 1; }
   wg setconf "$(_landing_iface "$1")" "$_sc"; _rc=$?
   rm -f "$_sc"
   return $_rc
@@ -1859,10 +1927,21 @@ kernel_up() { # kernel_up [落地]：不给名字就对所有落地各建一张�
   fi
   _iface=$(_landing_iface "$LND")
   _has modprobe && modprobe wireguard >/dev/null 2>&1
-  ip link del dev "$_iface" >/dev/null 2>&1
+  if ip link show dev "$_iface" >/dev/null 2>&1; then
+    _owned_link "$LND" || { err "网卡 $_iface 已被其他服务使用，未修改"; return 1; }
+    kernel_down "$LND"
+  fi
+  _table=$(_landing_table "$LND")
+  case "$_table" in 0|253|254|255) err "拒绝使用系统路由表 $_table"; return 1 ;; esac
+  for _fam in 4 6; do
+    if [ -n "$(ip -"$_fam" route show table "$_table" 2>/dev/null)" ]; then
+      err "IPv$_fam 路由表 $_table 已被占用，未覆盖"; return 1
+    fi
+  done
   ip link add dev "$_iface" type wireguard || { err "建不了 WireGuard 网卡"; return 1; }
   # 回来的包从这张网卡进来，严格的“反向路径检查”会把它当成假包丢掉，这张网卡单独改成宽松模式
-  echo 2 > "/proc/sys/net/ipv4/conf/$_iface/rp_filter" 2>/dev/null
+  ip link set dev "$_iface" alias wg-luodi-managed || { ip link del dev "$_iface"; return 1; }
+  [ ! -w "/proc/sys/net/ipv4/conf/$_iface/rp_filter" ] || echo 2 > "/proc/sys/net/ipv4/conf/$_iface/rp_filter"
   # Ubuntu 新版自带 wg 的 AppArmor 规则：wg 只能读 /etc/wireguard/ 里的文件，
   # 放别处会报 “fopen: Permission denied”，所以临时配置写到这个目录里（_wg_load 里）
   if [ "$(_epm)" = "$(_landing_epmark "$LND")" ]; then _ep_rule_sync "$LND"; else _ep_rule_del "$LND"; fi
@@ -1870,9 +1949,11 @@ kernel_up() { # kernel_up [落地]：不给名字就对所有落地各建一张�
     ip link del dev "$_iface" >/dev/null 2>&1; err "WireGuard 配置装不进网卡"; return 1
   fi
   for _a in $WG_ADDR4; do ip -4 addr add "$_a" dev "$_iface" || { ip link del dev "$_iface"; return 1; }; done
-  for _a in $WG_ADDR6; do ip -6 addr add "$_a" dev "$_iface" 2>/dev/null; done
+  for _a in $WG_ADDR6; do
+    ip -6 addr add "$_a" dev "$_iface" 2>/dev/null || { [ "$WG_HAS6" != 1 ] || { kernel_down "$LND"; return 1; }; }
+  done
   ip link set dev "$_iface" mtu "$(wg_mtu)" up || { ip link del dev "$_iface"; return 1; }
-  _rules_add "$LND"
+  _rules_sync "$LND" || { kernel_down "$LND"; err "专用路由设置失败"; return 1; }
   # 还没选过连落地机的路：现在试（第一次装、更新、换配置、换模式后）
   # 选路时留一个标记文件（里面是进程号）：状态页能显示“正在选路”，巡检也不会把正在启动的网关当成挂了去重启。
   case "$(_lget "$LND" EP_MARK)" in ''|retry)
@@ -1888,10 +1969,12 @@ kernel_down() { # kernel_down [落地]：不给名字就拆掉所有落地的网
     for _n in $(_landing_names); do kernel_down "$_n"; done
     return 0
   fi
+  _owned_link "${1:-}" || return 0
   _mark=$(_landing_mark "${1:-}"); _table=$(_landing_table "${1:-}"); _pref=$(_landing_pref "${1:-}")
   for _f in 4 6; do
     while ip -$_f rule del fwmark "$_mark" lookup "$_table" pref "$_pref" 2>/dev/null; do :; done
-    ip -$_f route flush table "$_table" 2>/dev/null
+    ip -$_f route del default dev "$_oi" table "$_table" 2>/dev/null
+    ip -$_f route del unreachable default table "$_table" 2>/dev/null
   done
   _ep_rule_del "${1:-}"
   ip link del dev "$(_landing_iface "${1:-}")" 2>/dev/null
@@ -1904,10 +1987,15 @@ kernel_ensure() { # kernel_ensure [落地]
   [ "$LANDING_TYPE" = socks5 ] && return 0
   _iface=$(_landing_iface "$LND"); _table=$(_landing_table "$LND")
   ip link show dev "$_iface" >/dev/null 2>&1 || return 1
-  if ! ip -4 rule show 2>/dev/null | grep -q "lookup $_table"; then _rules_add "$LND"; log "专用路由规则丢了，已补回"; fi
-  if ! ip -4 route show table "$_table" 2>/dev/null | grep -q default; then _rules_add "$LND"; log "专用路由表丢了，已补回"; fi
-  # IPv6 那一份（机器有 IPv6 才查；没有 IPv6 的内核会直接报错，不用管）
-  if [ -e /proc/net/if_inet6 ] && ! ip -6 rule show 2>/dev/null | grep -q "lookup $_table"; then _rules_add "$LND"; log "IPv6 专用路由规则丢了，已补回"; fi
+  _owned_link "$LND" || return 1
+  for _f in 4 6; do
+    if [ "$_f" = 6 ] && [ ! -e /proc/net/if_inet6 ] && [ "$WG_HAS6" != 1 ]; then continue; fi
+    if ! _rule_present "$_f" "$(_landing_mark "$LND")" "$_table" "$(_landing_pref "$LND")" ||
+       ! ip -$_f route show table "$_table" 2>/dev/null | grep -Eq '^(unreachable )?default( |$)'; then
+      _rules_sync "$LND" || return 1
+      log "专用路由或规则丢失，已补回"; break
+    fi
+  done
   _live_sync "$LND"
   # 用着直连标记却很久没握手（比如别的程序改了防火墙）：清掉选择，让网关重启时重新试
   _hs=$(wg show "$_iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
@@ -1971,7 +2059,7 @@ strip
     .inbounds |= map(if hit then .tag = (.tag // ("wg-luodi-in-" + (.port | tostring))) else . end)
     | ([.inbounds[] | select(hit) | {tag, l: ($pmap[(.port | tostring)] // "")}] | sort_by(.l) | group_by(.l)
        | map({type: "field", inboundTag: map(.tag), outboundTag: otag(.[0].l)})) as $rules
-    | .outbounds = ((.outbounds // []) | if length == 0 then [{protocol: "freedom", tag: "direct"}] else . end) + $obs
+    | .outbounds = ((.outbounds // []) | if length == 0 then [{protocol: "freedom", tag: "direct"}] else . end) + (env.WGL_OBS | fromjson)
     | .routing = ((.routing // {}) | .rules = ($rules + (.rules // [])))
   end'
 JQ_SB="$JQ_COMMON"'
@@ -1987,7 +2075,7 @@ strip
     .inbounds |= map(if hit then .tag = (.tag // ("wg-luodi-in-" + (.listen_port | tostring))) else . end)
     | ([.inbounds[] | select(hit) | {tag, l: ($pmap[(.listen_port | tostring)] // "")}] | sort_by(.l) | group_by(.l)
        | map({inbound: map(.tag), outbound: otag(.[0].l)})) as $rules
-    | .outbounds = ((.outbounds // []) | if length == 0 then [{type: "direct", tag: "direct"}] else . end) + $obs
+    | .outbounds = ((.outbounds // []) | if length == 0 then [{type: "direct", tag: "direct"}] else . end) + (env.WGL_OBS | fromjson)
     | .route = ((.route // {}) | .rules = ((.rules // []) as $r
         | ([range(0; $r | length) | select(($r[.].action // "") != "sniff")] | .[0] // ($r | length)) as $i
         | $r[:$i] + $rules + $r[$i:]))
@@ -1996,16 +2084,16 @@ strip
 # 网关的 SOCKS5 出站，三种程序各写各的格式（每个落地一个，tag 和 SOCKS 端口按落地来）
 _ob_xray() { # _ob_xray <落地> new|old
   if [ "$2" = new ]; then
-    "$JQ" -nc --arg tag "$(_ob_tag "$1")" --argjson sp "$(_lget "$1" SOCKS_PORT)" --arg u "$(st_get SOCKS_USER)" --arg p "$(st_get SOCKS_PASS)" \
-      '{tag: $tag, protocol: "socks", settings: {address: "127.0.0.1", port: $sp, user: $u, pass: $p}}'
+    WGL_U="$(st_get SOCKS_USER)" WGL_P="$(st_get SOCKS_PASS)" "$JQ" -nc --arg tag "$(_ob_tag "$1")" --argjson sp "$(_lget "$1" SOCKS_PORT)" \
+      '{tag: $tag, protocol: "socks", settings: {address: "127.0.0.1", port: $sp, user: env.WGL_U, pass: env.WGL_P}}'
   else
-    "$JQ" -nc --arg tag "$(_ob_tag "$1")" --argjson sp "$(_lget "$1" SOCKS_PORT)" --arg u "$(st_get SOCKS_USER)" --arg p "$(st_get SOCKS_PASS)" \
-      '{tag: $tag, protocol: "socks", settings: {servers: [{address: "127.0.0.1", port: $sp, users: [{user: $u, pass: $p}]}]}}'
+    WGL_U="$(st_get SOCKS_USER)" WGL_P="$(st_get SOCKS_PASS)" "$JQ" -nc --arg tag "$(_ob_tag "$1")" --argjson sp "$(_lget "$1" SOCKS_PORT)" \
+      '{tag: $tag, protocol: "socks", settings: {servers: [{address: "127.0.0.1", port: $sp, users: [{user: env.WGL_U, pass: env.WGL_P}]}]}}'
   fi
 }
 _ob_sb() { # _ob_sb <落地>
-  "$JQ" -nc --arg tag "$(_ob_tag "$1")" --argjson sp "$(_lget "$1" SOCKS_PORT)" --arg u "$(st_get SOCKS_USER)" --arg p "$(st_get SOCKS_PASS)" \
-    '{type: "socks", tag: $tag, server: "127.0.0.1", server_port: $sp, version: "5", username: $u, password: $p}'
+  WGL_U="$(st_get SOCKS_USER)" WGL_P="$(st_get SOCKS_PASS)" "$JQ" -nc --arg tag "$(_ob_tag "$1")" --argjson sp "$(_lget "$1" SOCKS_PORT)" \
+    '{type: "socks", tag: $tag, server: "127.0.0.1", server_port: $sp, version: "5", username: env.WGL_U, password: env.WGL_P}'
 }
 _ports_json() { # "a b" -> [a,b]
   printf '%s\n' $1 | awk 'BEGIN { printf "[" } /^[0-9]+$/ { printf "%s%s", (n++ ? "," : ""), $1 } END { printf "]" }'
@@ -2028,6 +2116,7 @@ _obs_json() { # _obs_json <类型> <映射> [xray 出站格式 new|old]
     case "$_seen" in *" $_ll "*) continue ;; esac
     _seen="$_seen$_ll "
     if [ "$1" = xray ]; then _one=$(_ob_xray "$_ll" "${3:-old}"); else _one=$(_ob_sb "$_ll"); fi
+    [ -n "$_one" ] || return 1
     _oj="$_oj$_one,"
   done
   printf '%s]' "${_oj%,}"
@@ -2035,7 +2124,12 @@ _obs_json() { # _obs_json <类型> <映射> [xray 出站格式 new|old]
 
 # Hysteria2（YAML）：在文件末尾加一段带标记的 outbounds + resolver；删的时候按标记整段删。
 # Hysteria2 不能按“入站端口”分流，所以这个实例（一个端口）整个走它端口所属的落地。
-hy_strip() { awk '/^# wg-luodi begin/ { skip = 1 } !skip { print } /^# wg-luodi end/ { skip = 0 }' "$1"; }
+hy_strip() {
+  awk '/^# wg-luodi begin/ { if (skip) exit 1; skip = 1; next }
+       /^# wg-luodi end/ { if (!skip) exit 1; skip = 0; next }
+       !skip { print }
+       END { if (skip) exit 1 }' "$1"
+}
 hy_block() { # hy_block <落地> <是否加 resolver 1|0>
   printf '# wg-luodi begin（WireGuard 落地：wg-luodi 自动加的，卸载时会自动删掉，请不要手动改这一段）\n'
   printf 'outbounds:\n  - name: %s\n    type: socks5\n    socks5:\n      addr: 127.0.0.1:%s\n      username: %s\n      password: %s\n' \
@@ -2053,19 +2147,21 @@ transform() {
   TF_ERR=""
   case "$1" in
     xray)
-      "$JQ" --argjson pmap "$(_map_json "$3")" --argjson obs "$(_obs_json xray "$3" "${5:-old}")" "$JQ_XRAY" "$2" > "$4" 2>/dev/null \
+      _obs=$(_obs_json xray "$3" "${5:-old}") || { TF_ERR="生成出站失败"; return 2; }
+      WGL_OBS="$_obs" "$JQ" --argjson pmap "$(_map_json "$3")" "$JQ_XRAY" "$2" > "$4" 2>/dev/null \
         || { TF_ERR="不是标准 JSON（可能带注释），jq 读不了"; return 2; } ;;
     sing-box)
-      "$JQ" --argjson pmap "$(_map_json "$3")" --argjson obs "$(_obs_json sing-box "$3")" "$JQ_SB" "$2" > "$4" 2>/dev/null \
+      _obs=$(_obs_json sing-box "$3" "${5:-old}") || { TF_ERR="生成出站失败"; return 2; }
+      WGL_OBS="$_obs" "$JQ" --argjson pmap "$(_map_json "$3")" "$JQ_SB" "$2" > "$4" 2>/dev/null \
         || { TF_ERR="不是标准 JSON（可能带注释），jq 读不了"; return 2; } ;;
     hysteria)
-      hy_strip "$2" > "$4"
+      hy_strip "$2" > "$4" || { TF_ERR="配置标记不完整或写入失败"; return 2; }
       if [ -n "$3" ]; then
         if grep -q '^outbounds:' "$4"; then TF_ERR="配置里已经有你自己写的 outbounds，为了不弄坏它，没有自动改"; return 2; fi
         _hl=${3%% *}; _hl=${_hl#*:}
         _res=1; grep -q '^resolver:' "$4" && _res=0
         [ -s "$4" ] && [ "$(tail -c 1 "$4" | od -An -c | tr -d ' ')" != '\n' ] && printf '\n' >> "$4"
-        hy_block "$_hl" "$_res" >> "$4"
+        hy_block "$_hl" "$_res" >> "$4" || { TF_ERR="写入配置失败"; return 2; }
       fi ;;
     *) TF_ERR="不认识的类型"; return 2 ;;
   esac
@@ -2098,13 +2194,19 @@ validate_cfg() { # validate_cfg <类型> <配置> <程序>
 
 _bkey() { printf '%s' "$1" | sed 's#^/##; s#[^A-Za-z0-9._-]#_#g'; }
 backup_cfg() { # 第一次改之前存一份原样（.orig），每次改之前再存一份（.last）
-  mkdir -p "$WGL_DIR/backup"; chmod 700 "$WGL_DIR/backup"
+  mkdir -p "$WGL_DIR/backup" && chmod 700 "$WGL_DIR/backup" || return 1
   _bk="$WGL_DIR/backup/$(_bkey "$1")"
-  [ -f "$_bk.orig" ] || cp -p "$1" "$_bk.orig"
-  cp -p "$1" "$_bk.last"
+  [ -f "$_bk.orig" ] || _put "$1" "$_bk.orig" || return 1
+  _put "$1" "$_bk.last"
 }
 # 写回配置：用 cat > 原文件，保留原来的属主和权限（Hysteria2 节点可能是普通用户在跑）
-put_cfg() { cat "$2" > "$1"; }
+put_cfg() {
+  # 同目录写完才替换，沿用原文件的权限和属主，保留配置文件本身的软链接。
+  _target=$(readlink -f "$1") || return 1
+  _pending=$(mktemp "$_target.wgl.XXXXXX") || return 1
+  cp -p "$_target" "$_pending" && cat "$2" > "$_pending" && mv -f "$_pending" "$_target" && return 0
+  rm -f "$_pending"; return 1
+}
 
 reg_add() { # 记下改过的配置，卸载时一个不漏
   touch "$REG"; chmod 600 "$REG"
@@ -2162,17 +2264,24 @@ apply_one() {
     transform "$_k" "$_c" "$_map" "$_new" "$_fmt" || { rm -f "$_new"; AP_MSG="$TF_ERR"; return 2; }
     if same_cfg "$_k" "$_c" "$_new"; then
       rm -f "$_new"
-      if [ -n "$_wp" ]; then AP_MSG="已经在走 WireGuard（$(_map_msg "$_map")）"; else AP_MSG="不涉及"; fi
+      if [ -n "$_wp" ]; then AP_MSG="已经在走指定落地（$(_map_msg "$_map")）"; else AP_MSG="不涉及"; fi
       return 0
     fi
   done
   [ "$_rs" = 1 ] && _failed_skip "$_c" && { rm -f "$_new"; AP_MSG="上次改这个配置失败过，配置没变化，先跳过（改了配置后会再试）"; return 2; }
   # 卸载时：如果除了我们加的东西以外，配置和第一次改之前一模一样，就把原文件逐字节放回去
   _orig="$WGL_DIR/backup/$(_bkey "$_c").orig"
-  if [ "$_act" = strip ] && [ -f "$_orig" ]; then
+  if [ -z "$_wp" ] && [ -f "$_orig" ]; then
     _o2="$_c.wgl-orig"; [ "$_k" != hysteria ] && _o2="$_c.wgl-orig.json"
-    transform "$_k" "$_c" "" "$_new" old && transform "$_k" "$_orig" "" "$_o2" old && same_cfg "$_k" "$_new" "$_o2" \
-      && cat "$_orig" > "$_new"
+    # 只有当前配置与我们改完的双栈版本仍一致时，才撤销自动扩大的监听范围。
+    _vbak="${_orig%.orig}.v6bak"
+    if [ -f "$_vbak" ] && [ -f "$_vbak.applied" ] &&
+       transform "$_k" "$_vbak.applied" "" "$_o2" old && same_cfg "$_k" "$_new" "$_o2"; then
+      transform "$_k" "$_vbak" "" "$_new" old || { rm -f "$_o2" "$_new"; AP_MSG="无法恢复原监听地址"; return 1; }
+    fi
+    if transform "$_k" "$_orig" "" "$_o2" old && same_cfg "$_k" "$_new" "$_o2"; then
+      cat "$_orig" > "$_new" || { rm -f "$_o2" "$_new"; AP_MSG="无法恢复备份"; return 1; }
+    fi
     rm -f "$_o2"
     validate_cfg "$_k" "$_new" "$_b"
     case $? in 0|3) _fmts="" ; _ok=1 ;; *) _fmts="old" ;; esac
@@ -2192,8 +2301,11 @@ apply_one() {
     return 1
   fi
   [ "$_rs" = 1 ] && [ "$_act" != strip ] && { _flap_ok "$_c" || { rm -f "$_new"; AP_MSG="这个配置一小时内被别的程序改回去太多次了，暂停自动修改"; return 2; }; }
-  backup_cfg "$_c"
-  put_cfg "$_c" "$_new"; rm -f "$_new"
+  backup_cfg "$_c" || { rm -f "$_new"; AP_MSG="无法备份，原配置没动"; return 1; }
+  if ! put_cfg "$_c" "$_new"; then
+    rm -f "$_new"; AP_MSG="配置写入失败，原配置没动"; return 1
+  fi
+  rm -f "$_new"
   AP_CHANGED=1
   [ -n "$_wp" ] && reg_add "$_k" "$_c" "$_st" "$_sn" "$_b" "$_al"
   if [ "$_rs" = 1 ]; then
@@ -2203,7 +2315,7 @@ apply_one() {
       3) AP_MSG="配置已改好，但找不到它的服务，没法自动重启：请你手动重启这个节点程序"; log "已改 $_c（需手动重启）"; return 0 ;;
       *)
         # 重启失败：换回改之前的配置，再重启一次，保证节点不被弄坏
-        cat "$WGL_DIR/backup/$(_bkey "$_c").last" > "$_c"
+        put_cfg "$_c" "$WGL_DIR/backup/$(_bkey "$_c").last" || { AP_MSG="恢复失败，请检查 $WGL_DIR/backup"; return 1; }
         svc_restart "$_st" "$_sn"
         _failed_mark "$_c"
         AP_MSG="改完后节点起不来，已经换回原来的配置并重启"
@@ -2213,7 +2325,7 @@ apply_one() {
   fi
   if [ -n "$_wp" ]; then
     if [ -n "$(_landing_names)" ]; then AP_MSG="已改好：$(_map_msg "$_map")"; else AP_MSG="已改好：端口 $_wp 走 WireGuard"; fi
-  else AP_MSG="已去掉 WireGuard 设置"; fi
+  else AP_MSG="已去掉落地设置"; fi
   log "$AP_MSG $_c"
   return 0
 }
@@ -2222,7 +2334,7 @@ apply_one() {
 apply_all() { # apply_all <apply|strip> <是否重启 1|0>
   _list=$(discover_nodes)
   if [ -z "$_list" ]; then
-    say "  这台服务器上暂时没有找到节点。以后在这些端口上搭的节点会自动走 WireGuard。"
+    say "  这台服务器上暂时没有找到节点。以后在这些端口上搭的节点会自动走指定落地。"
     return 0
   fi
   printf '%s\n' "$_list" | while IFS='|' read -r k c st sn b al; do
@@ -2306,8 +2418,9 @@ v6_fix_all() {
     esac
     mkdir -p "$WGL_DIR/backup"; chmod 700 "$WGL_DIR/backup"
     _vb="$WGL_DIR/backup/$(_bkey "$c").v6bak"
-    cp -p "$c" "$_vb" || { rm -f "$_n"; continue; }
-    put_cfg "$c" "$_n"; rm -f "$_n"
+    _put "$c" "$_vb" && _put "$_n" "$_vb.applied" || { rm -f "$_n"; err "双栈备份失败：$c"; continue; }
+    put_cfg "$c" "$_n" || { rm -f "$_n"; err "双栈配置写入失败：$c"; continue; }
+    rm -f "$_n"
     svc_restart "$st" "$sn"; _rc=$?
     _ok=0
     if [ "$_rc" = 0 ]; then
@@ -2322,7 +2435,7 @@ v6_fix_all() {
       info "$_label：原来只听 IPv4（客户端填 IPv6 连不上），已改成同时听 IPv4 和 IPv6，并重启了这个节点。原配置备份在 $_vb"
       log "双栈：已改 $c（$_need）"
     else
-      cat "$_vb" > "$c"
+      put_cfg "$c" "$_vb" || { err "恢复失败，备份在 $_vb"; continue; }
       [ "$_rc" = 3 ] || svc_restart "$st" "$sn"
       _v6_mark "$c"
       if [ "$_rc" = 3 ]; then
@@ -2559,19 +2672,31 @@ IP_URLS=${WGL_IP_URLS:-"https://api.ip.sb/ip https://api64.ipify.org https://ifc
 ip_via() { # ip_via [curl 参数…] -> 打印 IP
   _has curl || return 1
   for _u in $IP_URLS; do
-    _r=$(_to 20 curl -fsS -A 'Mozilla/5.0' --connect-timeout 8 --max-time 15 "$@" "$_u" 2>/dev/null | tr -d ' \r\n')
+    _r=$(_probe_curl 20 -fsS -A 'Mozilla/5.0' --connect-timeout 8 --max-time 15 "$@" "$_u" 2>/dev/null | tr -d ' \r\n')
     if _is_ip4 "$_r" || _is_ip6 "$_r"; then printf '%s' "$_r"; return 0; fi
   done
   return 1
 }
-wg_exit_ip() { # wg_exit_ip [落地]：经这个落地的 SOCKS 入站测出口 IP（不给落地就测默认落地的）
-  ip_via -x "socks5h://$(st_get SOCKS_USER):$(st_get SOCKS_PASS)@127.0.0.1:$(_lget "${1:-$LND}" SOCKS_PORT)"
+# 用标准输入传递随机凭据，每次重试都重新提供，避免暴露在进程参数中。
+_gateway_probe() {
+  WGL_PROXY_AUTH="$(st_get SOCKS_USER):$(st_get SOCKS_PASS)" "$1" -x "socks5h://127.0.0.1:$2"
 }
-server_ip() { ip_via -4 || ip_via -6; }
+_probe_curl() {
+  _probe_timeout="$1"; shift
+  if [ -n "$WGL_PROXY_AUTH" ]; then
+    printf 'proxy-user = "%s"\n' "$WGL_PROXY_AUTH" | _to "$_probe_timeout" curl -q --config - --noproxy "" "$@"
+  else
+    _to "$_probe_timeout" curl -q --noproxy "" "$@"
+  fi
+}
+wg_exit_ip() { # wg_exit_ip [落地]：经这个落地的 SOCKS 入站测出口 IP（不给落地就测默认落地的）
+  _gateway_probe ip_via "$(_lget "${1:-$LND}" SOCKS_PORT)"
+}
+server_ip() { ip_via -x "" -4 || ip_via -x "" -6; }
 # 测下载速度（Mbps）。超时（20 秒）也照样用已经下载的部分算平均速度。
 _speed() { # _speed [curl 参数…]
   _has curl || return 1
-  _b=$(_to 30 curl -sS -o /dev/null -w '%{speed_download}' --connect-timeout 8 --max-time 20 "$@" "$WGL_SPEED_URL" 2>/dev/null)
+  _b=$(_probe_curl 30 -x "" -fsS -o /dev/null -w '%{speed_download}' --connect-timeout 8 --max-time 20 "$@" "$WGL_SPEED_URL" 2>/dev/null) || [ "$?" = 28 ] || return 1
   awk -v b="$_b" 'BEGIN { if (b + 0 <= 0) exit 1; printf "%.1f", b * 8 / 1000000 }'
 }
 # 同时开 N 个连接下载，速度加起来（Mbps）。单个连接受延迟、丢包限制跑不满时，多个连接加起来会明显更快。
@@ -2602,7 +2727,7 @@ _speed_verdict() { # _speed_verdict <raw> <raw4> <gw> <direct>
     base = (r != "") ? r : g
     if (d != "" && base != "" && base > d * 1.5) {
       print "服务器上 WireGuard 比平时的出口快很多，WireGuard 和网关这一段都没问题。"
-      print "    如果手机上用走 WireGuard 的节点还是觉得慢，慢在手机到服务器这一段或节点程序本身（两种节点共用），和 WireGuard 无关"; exit }
+      print "    如果手机上用走落地的节点还是觉得慢，慢在手机到服务器这一段或节点程序本身（两种节点共用），和 WireGuard 无关"; exit }
     if (r4 != "" && base != "" && r4 > base * 1.5) {
       print "单个连接跑不满、4 个连接加起来快很多：是服务器到落地机这段的延迟或丢包限制了每个连接的速度，"
       print "    落地机本身带宽还有余量。网页、测速软件开多个连接时会快一些，脚本这边没法再提速"; exit }
@@ -2616,7 +2741,7 @@ _speed_verdict() { # _speed_verdict <raw> <raw4> <gw> <direct>
 _l2tp_active() { [ -f "$WGL_L2TP_DIR/v2-owned" ] && [ ! -f "$WGL_L2TP_DIR/disabled" ]; }
 _l2tp_note() {
   _l2tp_active || return 0
-  printf '\n  （这台服务器装了 L2TP-VPS：不走 WireGuard 的流量走 L2TP；L2TP 排除端口上的节点用服务器自己的 IP）'
+  printf '\n  （这台服务器装了 L2TP-VPS：不走落地的流量走 L2TP；L2TP 排除端口上的节点用服务器自己的 IP）'
 }
 # 服务器的外网 IPv4 / IPv6（客户端填的“服务器地址”）。每种最多等十几秒，没有就打印空。
 # 装了 L2TP-VPS 时，普通的 curl 走 L2TP，查到的是 L2TP 的出口 IP。客户端填它连不进来（L2TP 只出站），
@@ -2665,9 +2790,9 @@ v6_report() {
   if [ -n "$_p6" ] && [ "$V6_KIND" = ula ]; then
     say "  提示：这台服务器网卡上的 IPv6 是内网地址 $V6_LOCAL，外网 IPv6 $_p6 是服务商转发过来的。"
     say "        填 IPv6 能不能连上，还要看服务商有没有把这个端口的 IPv6 也转发进来。"
-    say "        如果连“不走 WireGuard 的节点”填 IPv6 也连不上，就是服务商没转发，脚本改不了，客户端请填 IPv4。"
+    say "        如果连“不走落地的节点”填 IPv6 也连不上，就是服务商没转发，脚本改不了，客户端请填 IPv4。"
   fi
-  say "  不管填 IPv4 还是 IPv6 连进来，走 WireGuard 的端口出口都是 WireGuard 的 IP。"
+  say "  不管填 IPv4 还是 IPv6 连进来，走落地的端口出口都是相应落地的 IP。"
 }
 
 # ---------- 20. 状态 ----------
@@ -2721,7 +2846,7 @@ do_status() {
   else
   say "  正在测出口 IP（要十几秒）…"
   _sip=$(server_ip)
-  say "  服务器平时的出口 IP（不走 WireGuard 的流量）：${_sip:-没测出来}"$(_l2tp_note)
+  say "  服务器平时的出口 IP（不走落地的流量）：${_sip:-没测出来}"$(_l2tp_note)
   for _n in ${_names:-""}; do
     _tag=""; [ -n "$_n" ] && _tag="落地 $_n："
     _lnd_load "$_n" 2>/dev/null
@@ -2729,7 +2854,8 @@ do_status() {
     _wip=$(wg_exit_ip "$_n")
     if [ -n "$_wip" ]; then
       say "  ${_tag}${_lkind} 出口 IP：$_wip"
-      if [ "$_wip" != "$_sip" ]; then info "${_tag}${_lkind} 是通的，出口 IP 和服务器 IP 不一样，分流正常。"
+      if [ -z "$_sip" ]; then warn "服务器出口未知，无法核对分流。"
+      elif [ "$_wip" != "$_sip" ]; then info "${_tag}${_lkind} 是通的，出口 IP 和服务器 IP 不一样，分流正常。"
       else warn "${_tag}${_lkind} 出口 IP 和服务器 IP 一样，请检查落地配置。"; fi
     else
       if [ "$LANDING_TYPE" = socks5 ]; then
@@ -2748,13 +2874,19 @@ do_status() {
   [ -z "$_psl" ] && _psl="127.0.0.1:$(st_get SOCKS_PORT)"
   discover_nodes | while IFS='|' read -r k c st sn b al; do
     [ -n "$k" ] || continue
-    if [ "$k" = panel ]; then say "  - 面板配置 $c：面板会覆盖改动，脚本不改。请在面板里给这个入站加一个 SOCKS5 出站：$_psl，用户名 $(st_get SOCKS_USER)，密码 $(st_get SOCKS_PASS)"; continue; fi
+    if [ "$k" = panel ]; then say "  - 面板配置 $c：面板会覆盖改动，脚本不改。请在面板里给这个入站加一个 SOCKS5 出站：$_psl，用户名 $(st_get SOCKS_USER)，密码见 $STATE"; continue; fi
     _mp=$(cfg_main_port "$k" "$c"); _wp=$(cfg_wg_ports "$k" "$c" "$al")
-    _ok="不走 WireGuard（用服务器平时的出口）"
+    _ok="不走落地（用服务器平时的出口）"
     if [ -n "$_wp" ]; then
-      _mm=$(_map_msg "$(_cfg_port_map "$_mp" "$al" $_wp)")
-      if [ "$k" = hysteria ]; then grep -q '^# wg-luodi begin' "$c" && _ok="走 WireGuard ✔（$_mm）" || _ok="应该走 WireGuard，但还没改好 ✘"
-      else "$JQ" -e '[.outbounds[]? | select((.tag // "") | test("^wg-luodi(-|$)"))] | length > 0' "$c" >/dev/null 2>&1 && _ok="走 WireGuard ✔（$_mm）" || _ok="应该走 WireGuard，但还没改好 ✘"; fi
+      _status_map=$(_cfg_port_map "$_mp" "$al" $_wp)
+      _mm=$(_map_msg "$_status_map")
+      _label=""
+      for _pair in $_status_map; do
+        _kind=$(_landing_kind "${_pair#*:}")
+        case "$_label" in "") _label=$_kind ;; "$_kind") ;; *) _label="混合落地" ;; esac
+      done
+      if [ "$k" = hysteria ]; then grep -q '^# wg-luodi begin' "$c" && _ok="走 $_label ✔（$_mm）" || _ok="应该走 $_label，但还没改好 ✘"
+      else "$JQ" -e '[.outbounds[]? | select((.tag // "") | test("^wg-luodi(-|$)"))] | length > 0' "$c" >/dev/null 2>&1 && _ok="走 $_label ✔（$_mm）" || _ok="应该走 $_label，但还没改好 ✘"; fi
     fi
     say "  - $(kind_cn "$k") 端口 ${_mp:-?}：$_ok    （$c）"
   done
@@ -2813,7 +2945,7 @@ client_outbound() { # client_outbound <类型> <配置> <端口> [连哪个地�
          elif .protocol == "vmess" then {type: "vmess", uuid: .settings.clients[0].id, security: "auto"}
          elif .protocol == "shadowsocks" then {type: "shadowsocks",
                method: (.settings.method // .settings.clients[0].method),
-               password: (if (.settings.clients // []) | length > 0 and (.settings.password // "") != "" then .settings.password + ":" + .settings.clients[0].password else (.settings.password // .settings.clients[0].password) end)}
+               password: (if ((.settings.clients // []) | length) > 0 and (.settings.password // "") != "" then .settings.password + ":" + .settings.clients[0].password else (.settings.password // .settings.clients[0].password) end)}
          elif .protocol == "socks" or .protocol == "mixed" then {type: "socks"} + (if .settings.accounts then {username: .settings.accounts[0].user, password: .settings.accounts[0].pass} else {} end)
          elif .protocol == "http" then {type: "http"} + (if .settings.accounts then {username: .settings.accounts[0].user, password: .settings.accounts[0].pass} else {} end)
          else error("unsupported") end)
@@ -2842,6 +2974,7 @@ client_outbound() { # client_outbound <类型> <配置> <端口> [连哪个地�
          elif .type == "hysteria2" then {type: "hysteria2", password: .users[0].password} + (if .obfs then {obfs: .obfs} else {} end)
          elif .type == "shadowsocks" then {type: "shadowsocks", method: .method, password: (if .users then .password + ":" + .users[0].password else .password end)}
          elif .type == "socks" or .type == "mixed" then {type: "socks"}
+           + (if (.users // [] | length) > 0 then {username: .users[0].username, password: .users[0].password} else {} end)
          else error("unsupported") end)
         + tls
         + (if .transport.type == "ws" then {transport: {type: "ws", path: (.transport.path // "/")}} else {} end)' 2>/dev/null ;;
@@ -2854,10 +2987,10 @@ client_outbound() { # client_outbound <类型> <配置> <端口> [连哪个地�
         [ -f "$_crt" ] && _sn=$(openssl x509 -in "$_crt" -noout -text 2>/dev/null | grep -o 'DNS:[^,]*' | head -n 1 | sed 's/DNS://')
       fi
       [ -n "$_pw" ] || return 1
-      "$JQ" -nc --arg pw "$_pw" --arg ob "$_ob" --arg sn "${_sn:-www.samsung.com}" --argjson port "$3" --arg srv "${4:-127.0.0.1}" '
-        {type: "hysteria2", server: $srv, server_port: $port, password: $pw,
+      WGL_PW="$_pw" WGL_OB="$_ob" "$JQ" -nc --arg sn "${_sn:-www.samsung.com}" --argjson port "$3" --arg srv "${4:-127.0.0.1}" '
+        {type: "hysteria2", server: $srv, server_port: $port, password: env.WGL_PW,
          tls: {enabled: true, insecure: true, server_name: $sn}}
-        + (if $ob != "" then {obfs: {type: "salamander", password: $ob}} else {} end)' ;;
+        + (if env.WGL_OB != "" then {obfs: {type: "salamander", password: env.WGL_OB}} else {} end)' ;;
   esac
 }
 
@@ -2866,14 +2999,15 @@ do_test() { # do_test [端口]
   INIT=$(st_get INIT)
   step "逐个节点实测出口 IP（每个节点要几秒）"
   _sip=$(server_ip)
-  say "  服务器平时的出口 IP（不走 WireGuard 的流量）：${_sip:-没测出来}"$(_l2tp_note)
+  say "  服务器平时的出口 IP（不走落地的流量）：${_sip:-没测出来}"$(_l2tp_note)
   # 每个落地的出口 IP 先测好（“端口:出口 IP”列在一起，后面按端口所属的落地取）
   _wips=""
   for _n in ${LANDINGS:-""}; do
     _w=$(wg_exit_ip "$_n")
     _wips="$_wips $_n:$_w"
-    if [ -n "$_n" ]; then say "  落地 $_n 的 WireGuard 出口 IP：${_w:-没测出来（WireGuard 不通）}"
-    else say "  WireGuard 出口 IP：${_w:-没测出来（WireGuard 不通）}"; fi
+    _kind=$(_landing_kind "$_n")
+    if [ -n "$_n" ]; then say "  落地 $_n 的 $_kind 出口 IP：${_w:-没测出来（落地不通）}"
+    else say "  WireGuard 出口 IP：${_w:-没测出来（落地不通）}"; fi
   done
   say ""
   _tdir=$(mktemp -d "${TMPDIR:-/tmp}/wgl-test.XXXXXX") || die "建不了临时目录"
@@ -2884,7 +3018,7 @@ do_test() { # do_test [端口]
       [ -n "$1" ] && [ "$1" != "$_p" ] && continue
       _wp=$(cfg_wg_ports "$k" "$c" "$al")
       _should="直连"; _pl=""; _wip=""
-      case " $_wp " in *" $_p "*) _should="WireGuard"; _pl=$(_cfg_port_landing "$_p" "$(cfg_main_port "$k" "$c")" "$al"); _wip=$(printf '%s' "$_wips" | tr ' ' '\n' | sed -n "s/^$_pl://p" | head -n 1) ;; esac
+      case " $_wp " in *" $_p "*) _pl=$(_cfg_port_landing "$_p" "$(cfg_main_port "$k" "$c")" "$al"); _should=$(_landing_kind "$_pl"); _wip=$(printf '%s' "$_wips" | tr ' ' '\n' | sed -n "s/^$_pl://p" | head -n 1) ;; esac
       # 先从 IPv4（127.0.0.1）连进节点测一次；节点也在 IPv6 上监听的话，再从 IPv6（::1）连进去测一次，
       # 确认“客户端填 IPv6 连进来”时出口也对。
       _srvs="127.0.0.1"
@@ -2894,19 +3028,20 @@ do_test() { # do_test [端口]
         _ob=$(client_outbound "$k" "$c" "$_p" "$_srv")
         if [ -z "$_ob" ]; then say "  - $(kind_cn "$k") 端口 $_p：这种节点脚本测不了，请用手机客户端连上它，打开 ip.sb 看。"; break; fi
         _lp=$(pick_free_port "$_p") || { err "找不到空闲端口来测试端口 $_p"; break; }
-        "$JQ" -n --argjson ob "$_ob" --argjson lp "$_lp" \
-          '{log: {level: "error"}, inbounds: [{type: "mixed", listen: "127.0.0.1", listen_port: $lp}], outbounds: [$ob + {tag: "node"}]}' > "$_tdir/c.json"
+        printf '%s' "$_ob" | "$JQ" --argjson lp "$_lp" \
+          '{log: {level: "error"}, inbounds: [{type: "mixed", listen: "127.0.0.1", listen_port: $lp}], outbounds: [. + {tag: "node"}]}' > "$_tdir/c.json"
         "$SB" run -c "$_tdir/c.json" </dev/null > "$_tdir/c.log" 2>&1 &
         _cp=$!
         _i=0; while [ "$_i" -lt 10 ] && ! port_listening "$_lp" tcp; do _i=$((_i + 1)); sleep 1; done
         _got=$(ip_via -x "http://127.0.0.1:$_lp")
         kill "$_cp" 2>/dev/null; wait "$_cp" 2>/dev/null
-        _allwip=$(printf '%s' "$_wips" | tr ' ' '\n' | sed 's/^[^:]*://' | tr '\n' ' ')
         if [ -z "$_got" ]; then
           _res="${RED}没测通${NC}（节点没响应或这条路不通）"
-        elif [ "$_should" = WireGuard ] && [ -n "$_wip" ] && [ "$_got" = "$_wip" ]; then _res="${GREEN}出口 $_got = WireGuard ✔${NC}${_pl:+（落地 $_pl）}"
-        elif [ "$_should" = 直连 ]; then
-          case " $_allwip " in *" $_got "*) _res="${RED}出口 $_got，和预期（$_should）不符 ✘${NC}" ;; *) _res="${GREEN}出口 $_got = 服务器平时的出口 IP ✔${NC}" ;; esac
+        elif [ "$_should" != 直连 ] && [ -n "$_wip" ] && [ "$_got" = "$_wip" ]; then _res="${GREEN}出口 $_got = $_should ✔${NC}${_pl:+（落地 $_pl）}"
+        elif [ "$_should" = 直连 ] && [ "$_got" = "$_sip" ]; then
+          _res="${GREEN}出口 $_got = 服务器平时的出口 IP ✔${NC}"
+        elif [ "$_should" = 直连 ] && [ -z "$_sip" ]; then
+          _res="出口 $_got，服务器出口未知，无法核对"
         else _res="${RED}出口 $_got，和预期（$_should）不符 ✘${NC}"; fi
         printf '  - %s 端口 %s，%s（应该走%s）：%b\n' "$(kind_cn "$k")" "$_p" "$_via" "$_should" "$_res"
       done
@@ -2927,7 +3062,7 @@ self_install() {
   [ "$_me" = "$_dst" ] && return 0
   mkdir -p "$(dirname "$WGL_CMD")"
   if [ -f "$_me" ] && grep -q '^WGL_VERSION=' "$_me"; then
-    cp -f "$_me" "$WGL_CMD.new"
+    cp -f "$_me" "$WGL_CMD.new" || return 1
   else
     _dl "$WGL_RAW_URL" "$WGL_CMD.new" || die "下载管理命令失败。请把脚本下载成文件再运行：curl -fsSL -o /root/wg-luodi.sh $WGL_RAW_URL && sh /root/wg-luodi.sh"
   fi
@@ -2969,14 +3104,19 @@ pick_gateway_ports() { # pick_gateway_ports [落地]
 gen_gateway() {
   write_gw_json "$GW_JSON.new" || die "生成网关配置失败"
   _ce=$("$SB" check -c "$GW_JSON.new" 2>&1) || { rm -f "$GW_JSON.new"; die "网关配置没通过检查：$(printf '%s' "$_ce" | tail -n 3 | tr '\n' ' ')"; }
-  mv -f "$GW_JSON.new" "$GW_JSON"; chmod 600 "$GW_JSON"
+  mv -f "$GW_JSON.new" "$GW_JSON" && chmod 600 "$GW_JSON" || die "无法写入网关配置"
+}
+
+_landing_kind() {
+  _lnd_load "$1" >/dev/null 2>&1 || return 1
+  if [ "$LANDING_TYPE" = socks5 ]; then printf SOCKS5; else printf WireGuard; fi
 }
 
 start_and_check_gateway() { # start_and_check_gateway [落地]：重启网关，测这个落地的出口 IP（不给落地就测默认落地的）
   _sg=${1:-$LND}
-  step "[启动] 启动网关并测试 WireGuard"
-  gw_restart
-  if ! gw_wait "$_sg"; then
+  step "[启动] 启动网关并测试 $(_landing_kind "$_sg")"
+  WIP=""
+  if ! gw_restart || ! gw_wait "$_sg"; then
     err "网关没有启动起来。"
     case "$INIT" in
       systemd) say "  看原因：journalctl -u wg-luodi -n 30 --no-pager" ;;
@@ -2988,9 +3128,9 @@ start_and_check_gateway() { # start_and_check_gateway [落地]：重启网关，
   WIP=$(wg_exit_ip "$_sg")
   _sgn=""; [ -n "$_sg" ] && case "$LANDINGS" in *' '*) _sgn="（落地 $_sg）" ;; esac
   if [ -n "$WIP" ]; then
-    info "WireGuard 通了${_sgn}，出口 IP：$WIP"
+    info "$(_landing_kind "$_sg") 通了${_sgn}，出口 IP：$WIP"
   else
-    warn "网关起来了，但通过 WireGuard${_sgn} 访问不了外网。走 WireGuard 的端口暂时会上不了网（不会偷偷改用服务器 IP）。"
+    warn "网关起来了，但通过 $(_landing_kind "$_sg")${_sgn} 访问不了外网。走落地的端口暂时会上不了网（不会偷偷改用服务器 IP）。"
     say "  常见原因：配置过期/钥匙换了、落地机不在线、服务器到落地机的 UDP 被屏蔽。修好后运行 wg-luodi set-conf${_sg:+ $_sg} 换配置。"
   fi
   return 0
@@ -3039,12 +3179,29 @@ _sb_prepare_update() {
 }
 
 # 出问题时把更新前的文件放回去
+_snapshot() {
+  [ ! -f "$WGL_CMD" ] || cp -p "$WGL_CMD" "$1/wg-luodi" || return 1
+  if [ -f "$SB.new" ] && [ -x "$SB" ]; then
+    ln "$SB" "$1/sing-box" 2>/dev/null || cp -p "$SB" "$1/sing-box" || return 1
+  fi
+  [ ! -f "$GW_JSON" ] || cp -p "$GW_JSON" "$1/gw.json" || return 1
+  cp -p "$STATE" "$1/state" || return 1
+  [ ! -d "$LANDINGS_DIR" ] || cp -Rp "$LANDINGS_DIR" "$1/landings"
+}
+
 _update_rollback() { # _update_rollback <备份目录>
-  [ -f "$1/wg-luodi" ] && _put "$1/wg-luodi" "$WGL_CMD"
-  [ -f "$1/sing-box" ] && _put "$1/sing-box" "$SB"
-  [ -f "$1/gw.json" ] && _put "$1/gw.json" "$GW_JSON"
-  [ -f "$1/state" ] && _put "$1/state" "$STATE"
-  if [ -d "$1/landings" ]; then rm -rf "$LANDINGS_DIR"; cp -rp "$1/landings" "$LANDINGS_DIR"; fi
+  for _file in wg-luodi sing-box gw.json state; do
+    [ -f "$1/$_file" ] || continue
+    case "$_file" in
+      wg-luodi) _dest=$WGL_CMD ;; sing-box) _dest=$SB ;;
+      gw.json) _dest=$GW_JSON ;; state) _dest=$STATE ;;
+    esac
+    _put "$1/$_file" "$_dest" || die "还原失败，请保留 $1"
+  done
+  if [ -d "$1/landings" ]; then
+    [ ! -d "$LANDINGS_DIR" ] || mv "$LANDINGS_DIR" "$1/failed-landings" || die "还原失败，请保留 $1"
+    mv "$1/landings" "$LANDINGS_DIR" || die "还原失败，请保留 $1"
+  fi
   load_all
 }
 
@@ -3058,29 +3215,24 @@ do_update() {
   step "[更新] wg-luodi ${_old_ver:-旧版} → $WGL_VERSION（WireGuard 配置、端口、模式都保留，不用重新填）"
   ensure_tools
   ensure_singbox_present
+  _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
   _sb_prepare_update
-  _lock 60 || { rm -f "$SB.new"; die "另一个 wg-luodi 正在运行，请稍后再试。"; }
   # 记下更新前的样子：隧道通不通、旧文件备份一份
-  _old_ok=""; gw_active && _old_ok=$(wg_exit_ip)
-  _bk="$WGL_DIR/update-backup"; rm -rf "$_bk"; mkdir -p "$_bk"; chmod 700 "$_bk"
-  [ -f "$WGL_CMD" ] && cp -p "$WGL_CMD" "$_bk/wg-luodi"
-  # sing-box 要换新版时才备份旧的；用硬链接，不多占硬盘（小鸡硬盘可能很小）
-  if [ -f "$SB.new" ] && [ -x "$SB" ]; then ln "$SB" "$_bk/sing-box" 2>/dev/null || cp -p "$SB" "$_bk/sing-box"; fi
-  [ -f "$GW_JSON" ] && cp -p "$GW_JSON" "$_bk/gw.json"
-  cp -p "$STATE" "$_bk/state"
-  [ -d "$LANDINGS_DIR" ] && cp -rp "$LANDINGS_DIR" "$_bk/landings"
-  # 1. 换上新版管理命令和 sing-box
-  self_install
+  _first_landing="$LND"
+  _old_ok=""; gw_active && _old_ok=$(wg_exit_ip "$_first_landing")
+  _bk=$(mktemp -d "$WGL_DIR/update-backup.XXXXXX") || die "无法创建更新备份"
+  _snapshot "$_bk" || die "更新备份失败，已停止"
+  self_install || die "无法安装管理脚本，备份保留在 $_bk"
   _gw_changed=0
   [ "$_MIGRATED" = 1 ] && _gw_changed=1
-  [ -f "$SB.new" ] && { mv -f "$SB.new" "$SB"; _gw_changed=1; }
+  [ -f "$SB.new" ] && { mv -f "$SB.new" "$SB" || die "安装网关失败，备份在 $_bk"; _gw_changed=1; }
   # 2. 用新版重新生成网关配置（先检查，通过了才换）和开机服务
   if ! write_gw_json "$GW_JSON.new" || ! "$SB" check -c "$GW_JSON.new" >/dev/null 2>&1; then
     rm -f "$GW_JSON.new"; _update_rollback "$_bk"; rm -rf "$_bk"
     die "新版生成的网关配置没通过检查，已换回旧版，什么都没改。请把这条提示发出来。"
   fi
   cmp -s "$GW_JSON.new" "$GW_JSON" || _gw_changed=1
-  mv -f "$GW_JSON.new" "$GW_JSON"; chmod 600 "$GW_JSON"
+  mv -f "$GW_JSON.new" "$GW_JSON" && chmod 600 "$GW_JSON" || die "无法写入网关配置"
   st_set VERSION "$WGL_VERSION"
   _svc_before=$(_svc_sum)
   install_services
@@ -3109,29 +3261,30 @@ do_update() {
         _rules_sync; _live_sync
       fi
     fi
-    WIP=$(wg_exit_ip)
+    WIP=$(wg_exit_ip "$_first_landing")
     if [ -z "$WIP" ]; then
       warn "更新后 WireGuard 没测通（更新前是好的），自动换回旧版。"
       _update_rollback "$_bk"; install_services; start_and_check_gateway; rm -rf "$_bk"
       die "已换回旧版 ${_old_ver:-}，节点照常能用。请把上面的提示发出来。"
     fi
-    info "网关没有变化，不用重启（WireGuard 出口 IP：$WIP）"
-  elif ! start_and_check_gateway || { [ -z "$WIP" ] && [ -n "$_old_ok" ]; }; then
+    info "网关没有变化，不用重启（$(_landing_kind "$_first_landing") 出口 IP：$WIP）"
+  elif ! start_and_check_gateway "$_first_landing" || { [ -z "$WIP" ] && [ -n "$_old_ok" ]; }; then
     warn "更新后网关没测通（更新前是好的），自动换回旧版。"
     _update_rollback "$_bk"; install_services; start_and_check_gateway; rm -rf "$_bk"
     die "已换回旧版 ${_old_ver:-}，节点照常能用。请把上面的提示发出来。"
   fi
   # 4. 用新版重新检查节点（已经改好的不会重复改），再把只听 IPv4 的节点改成双栈
-  step "[节点] 重新检查走 WireGuard 的节点"
+  step "[节点] 重新检查走落地的节点"
   rm -f "$WGL_DIR/failed" "$WGL_DIR/v6failed"
   apply_all apply 1
   v6_fix_all
   _unlock
   rm -rf "$_bk"
+  LND="$_first_landing"
   log "更新完成：${_old_ver:-?} → $WGL_VERSION"
   step "更新好了！现在是 $WGL_VERSION 版"
-  say "  走 WireGuard 的端口：$(_landings_ports_text)"
-  say "  WireGuard 出口 IP：${WIP:-（暂时没测通）}"
+  say "  走落地的端口：$(_landings_ports_text)"
+  say "  $(_landing_kind "$LND") 出口 IP：${WIP:-（暂时没测通）}"
   v6_report
   say "  以后管理直接输入：wg-luodi"
 }
@@ -3148,7 +3301,7 @@ do_self_update() {
   installed || die "还没有安装。请先运行安装命令。"
   _nf=$(mktemp "${TMPDIR:-/tmp}/wg-luodi-new.XXXXXX") || die "建不了临时文件"
   info "下载最新版脚本…"
-  _gh_dl "$WGL_RAW_URL" "$_nf" || { rm -f "$_nf"; die "下载最新版失败（连不上 GitHub），请稍后再试。"; }
+  _dl "$WGL_RAW_URL" "$_nf" || { rm -f "$_nf"; die "下载最新版失败（连不上 GitHub），请稍后再试。"; }
   if ! grep -q '^WGL_VERSION=' "$_nf" || ! sh -n "$_nf" 2>/dev/null; then
     rm -f "$_nf"; die "下载的脚本不完整，请稍后再试。"
   fi
@@ -3162,7 +3315,7 @@ do_self_update() {
 do_install() {
   need_root
   detect_os; detect_init; detect_virt; detect_net
-  printf "\n${BOLD}wg-luodi：WireGuard 落地一键脚本（版本 %s）${NC}\n" "$WGL_VERSION"
+  printf "\n${BOLD}wg-luodi：WireGuard / SOCKS5 落地一键脚本（版本 %s）${NC}\n" "$WGL_VERSION"
   print_env
   # 已经装过、又没给新配置/新端口：直接更新到这个版本（配置、端口、模式都保留）
   if installed && [ -z "$WG_CONF_FILE$WG_PORTS" ] && [ "${WGL_FORCE_REINSTALL:-0}" != 1 ]; then
@@ -3183,7 +3336,8 @@ do_install() {
   fi
   ensure_tools
   mkdir -p "$WGL_DIR"; chmod 700 "$WGL_DIR"
-  _tc="$WGL_DIR/wg.conf.new"
+  _tc=$(mktemp "$WGL_DIR/wg.conf.XXXXXX") || die "无法创建临时配置"
+  trap 'rm -f "$_tc"; _unlock' EXIT
   step "[1/2] 落地配置（WireGuard 或 SOCKS5）"
   get_conf "$_tc"
   step "[2/2] 端口"
@@ -3214,6 +3368,12 @@ do_install() {
   _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
   # 重新安装：先把旧落地全清掉（网卡先拆，不然旧网卡名会残留）。网关端口尽量沿用，
   # 这样节点配置里写的端口不用变，重复安装时节点配置一个字节都不动。
+  if installed; then
+    _saved=$(mktemp -d "$WGL_DIR/reinstall.XXXXXX") || die "无法创建重装备份"
+    _snapshot "$_saved" || die "重装备份失败，已停止"
+    [ ! -f "$CONF" ] || cp -p "$CONF" "$_saved/wg.conf" || die "旧配置备份失败，已停止"
+    info "重装前的配置已保存到 $_saved"
+  fi
   _keep_sp=""; _keep_dp=""
   if [ -n "$(_landing_names)" ]; then
     case "$(_landing_names)" in *' '*) warn "重新安装会删掉所有旧落地（$(_landings_names_text)），只留新装的这一个。" ;; esac
@@ -3238,26 +3398,27 @@ do_install() {
   for _k in PORTS EP_FAM EP_MARK SOCKS_PORT DNS_PORT EP_MTU EP_CHECK; do _st_del "$_k"; done
   pick_gateway_ports "$_lname"
   gen_gateway
-  self_install
+  self_install || die "无法安装管理脚本"
   install_services
+  LND="$_lname"
   start_and_check_gateway "$_lname" || { _unlock; die "网关启动失败，节点配置没有改动。"; }
-  step "[节点] 给走 WireGuard 的端口改路由"
+  step "[节点] 给走落地的端口改路由"
   rm -f "$WGL_DIR/failed" "$WGL_DIR/v6failed"
   apply_all apply 1
   v6_fix_all
   _unlock
   log "安装完成：模式 $MODE，落地 $_lname，端口 $PORTS"
   step "装好了！"
-  say "  落地：$_lname，走 WireGuard 的端口：$PORTS"
-  say "  WireGuard 出口 IP：${WIP:-（暂时没测通）}"
+  say "  落地：$_lname，走落地的端口：$PORTS"
+  say "  $(_landing_kind "$LND") 出口 IP：${WIP:-（暂时没测通）}"
   v6_report
   say ""
   say "  怎么确认生效："
-  say "  1. 手机/电脑客户端连上“端口在上面列表里”的节点，浏览器打开 ip.sb，显示的应该是 WireGuard 出口 IP；"
+  say "  1. 手机/电脑客户端连上“端口在上面列表里”的节点，浏览器打开 ip.sb，显示的应该是对应落地的出口 IP；"
   say "  2. 连其它端口的节点打开 ip.sb，显示的还是服务器平时的出口 IP；"
   say "  3. 或者直接在服务器上运行：wg-luodi test   （逐个节点自动实测）"
   say ""
-  say "  以后管理：输入 wg-luodi 打开中文菜单。以后在这些端口新搭的节点，会自动走 WireGuard。"
+  say "  以后管理：输入 wg-luodi 打开中文菜单。以后在这些端口新搭的节点，会自动走指定落地。"
 }
 
 # ---------- 23. 管理命令 ----------
@@ -3344,11 +3505,15 @@ _ports_change() { # _ports_change add|del [落地] 端口…（只有一个落�
   _cur=$(_lget "$_lnd" PORTS)
   _in="$*"
   if [ -z "$_in" ]; then
-    if [ -n "$_lnd" ]; then say "落地 $_lnd 现在走 WireGuard 的端口：${_cur:-（还没有）}"; else say "现在走 WireGuard 的端口：$PORTS"; fi
+    if [ -n "$_lnd" ]; then say "落地 $_lnd 现在走落地的端口：${_cur:-（还没有）}"; else say "现在走落地的端口：$PORTS"; fi
     if [ "$shift_act" = add ]; then ask "要加哪些端口？可以填多个，用空格隔开" ""; else ask "要去掉哪些端口？可以填多个，用空格隔开" ""; fi
     _in="$ANS"
   fi
   parse_ports "$_in" || die "$PARSE_ERR"
+  _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
+  load_landings
+  _resolve_landing "$_lnd" || die "落地列表已变化，请重试。"
+  _cur=$(_lget "$_lnd" PORTS)
   if [ "$shift_act" = add ]; then _check_ports_free "$_lnd" $PORTS_OUT; fi
   _new=""
   if [ "$shift_act" = add ]; then
@@ -3369,7 +3534,6 @@ _ports_change() { # _ports_change add|del [落地] 端口…（只有一个落�
       die "至少要留一个端口。想全部去掉请用卸载：wg-luodi uninstall"
     fi
   fi
-  _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
   _lset "$_lnd" PORTS "$_new"
   PORTS=$(_all_ports)
   rm -f "$WGL_DIR/failed"
@@ -3377,7 +3541,7 @@ _ports_change() { # _ports_change add|del [落地] 端口…（只有一个落�
   apply_all apply 1
   v6_fix_all
   _unlock
-  if [ -n "$_lnd" ]; then info "落地 $_lnd 现在走 WireGuard 的端口：${_new:-（还没有）}"; else info "现在走 WireGuard 的端口：$PORTS"; fi
+  if [ -n "$_lnd" ]; then info "落地 $_lnd 现在走落地的端口：${_new:-（还没有）}"; else info "现在走落地的端口：$PORTS"; fi
 }
 
 do_set_conf() { # do_set_conf [落地] [文件]：换某个落地的 WireGuard 配置（换钥匙时用）。节点配置不用动。
@@ -3399,31 +3563,31 @@ do_set_conf() { # do_set_conf [落地] [文件]：换某个落地的 WireGuard �
     else die "有多个落地，请指定落地：wg-luodi set-conf <落地> [文件]（现在有：$(_landings_names_text)）"; fi
   fi
   [ -n "$_file" ] && WG_CONF_FILE="$_file"
-  _tc="$WGL_DIR/wg.conf.new"
+  _tc=$(mktemp "$WGL_DIR/wg.conf.XXXXXX") || die "无法创建临时配置"
+  trap 'rm -f "$_tc"; _unlock' EXIT
   get_conf "$_tc"
   check_endpoint
   _new_fam="$EP_FAM"
   if [ -n "$_lnd" ]; then _cf="$(_landing_dir "$_lnd")/wg.conf"; else _cf="$CONF"; fi
   _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
+  [ "$LANDINGS" = "$(_landing_names)" ] || die "落地列表已变化，请重试。"
   # 先看看旧配置现在通不通：通的话，新配置测不通就自动换回旧的（防止贴错配置把好好的隧道弄断）
   _old_ok=""; _old_fam=$(_lget "$_lnd" EP_FAM); _old_epm=$(_lget "$_lnd" EP_MARK); _old_epmtu=$(_lget "$_lnd" EP_MTU)
   gw_active && _old_ok=$(wg_exit_ip "$_lnd")
-  cp -p "$_cf" "$_cf.prev"
-  mv -f "$_tc" "$_cf"; chmod 600 "$_cf"
+  cp -p "$_cf" "$_cf.prev" && cp -p "$GW_JSON" "$GW_JSON.prev" || die "备份配置失败，未更换"
+  chmod 600 "$_tc" && mv -f "$_tc" "$_cf" || die "无法替换配置"
   _lset "$_lnd" EP_FAM "$_new_fam"; _lset "$_lnd" EP_MARK ""
   if ! write_gw_json "$GW_JSON.new" || ! "$SB" check -c "$GW_JSON.new" >/dev/null 2>&1; then
     mv -f "$_cf.prev" "$_cf"; _lset "$_lnd" EP_FAM "$_old_fam"; _lset "$_lnd" EP_MARK "$_old_epm"; _lset "$_lnd" EP_MTU "$_old_epmtu"; rm -f "$GW_JSON.new"; _unlock
     die "新配置生成的网关配置没通过检查，已换回旧配置。"
   fi
-  cp -p "$GW_JSON" "$GW_JSON.prev" 2>/dev/null
-  mv -f "$GW_JSON.new" "$GW_JSON"
-  start_and_check_gateway "$_lnd"
-  if [ -z "$WIP" ] && [ -n "$_old_ok" ] && [ "${WG_KEEP_NEW:-0}" != 1 ]; then
-    warn "新配置测不通，旧配置刚才是通的，自动换回旧配置。"
+  if ! mv -f "$GW_JSON.new" "$GW_JSON" || ! start_and_check_gateway "$_lnd" ||
+     { [ -z "$WIP" ] && [ -n "$_old_ok" ] && [ "${WG_KEEP_NEW:-0}" != 1 ]; }; then
+    warn "新网关启动失败或出口断开，自动换回旧配置。"
     cp -p "$_cf" "$_cf.bad"; chmod 600 "$_cf.bad"
     mv -f "$_cf.prev" "$_cf"; _lset "$_lnd" EP_FAM "$_old_fam"; _lset "$_lnd" EP_MARK "$_old_epm"; _lset "$_lnd" EP_MTU "$_old_epmtu"
     if [ -f "$GW_JSON.prev" ]; then mv -f "$GW_JSON.prev" "$GW_JSON"; else load_all; write_gw_json "$GW_JSON"; fi
-    start_and_check_gateway "$_lnd"
+    start_and_check_gateway "$_lnd" || err "旧网关重启失败，请检查服务日志"
     _unlock
     say "  测不通的新配置留在 $_cf.bad（权限 600）。确定要用它（比如落地机还没开好），运行：WG_KEEP_NEW=1 wg-luodi set-conf${_lnd:+ $_lnd} $_cf.bad"
     return 1
@@ -3431,7 +3595,7 @@ do_set_conf() { # do_set_conf [落地] [文件]：换某个落地的 WireGuard �
   rm -f "$GW_JSON.prev"
   # 隧道支持的 IP 类型变了（比如新配置没有 IPv6），节点不用改：网关自己处理
   _unlock
-  info "WireGuard 配置已更换${_lnd:+（落地 $_lnd）}。旧配置留在 $_cf.prev（权限 600）。"
+  info "$(_landing_kind "$_lnd") 配置已更换${_lnd:+（落地 $_lnd）}。旧配置留在 $_cf.prev（权限 600）。"
 }
 
 # ---------- 23b. 落地管理：加 / 删 / 列出 / 改名 ----------
@@ -3448,7 +3612,8 @@ do_add_landing() { # do_add_landing [名字]：再加一份 WireGuard 配置（�
   fi
   _landing_valid "$_name" || die "落地名字不对：只能用小写字母、数字和 -，最多 12 个字符，还至少要含一个字母。"
   case " $LANDINGS " in *" $_name "*) die "已经有落地 $_name 了。" ;; esac
-  _tc="$WGL_DIR/wg.conf.new"
+  _tc=$(mktemp "$WGL_DIR/wg.conf.XXXXXX") || die "无法创建临时配置"
+  trap 'rm -f "$_tc"; _unlock' EXIT
   step "[1/2] 落地配置（落地 $_name，WireGuard 或 SOCKS5）"
   get_conf "$_tc"
   step "[2/2] 端口（走落地 $_name 的节点端口）"
@@ -3457,8 +3622,10 @@ do_add_landing() { # do_add_landing [名字]：再加一份 WireGuard 配置（�
   check_endpoint
   _new_fam="$EP_FAM"
   _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
-  mkdir -p "$(_landing_dir "$_name")"; chmod 700 "$(_landing_dir "$_name")"
-  mv -f "$_tc" "$(_landing_dir "$_name")/wg.conf"; chmod 600 "$(_landing_dir "$_name")/wg.conf"
+  load_landings
+  _check_ports_free "$_name" $PORTS
+  mkdir "$(_landing_dir "$_name")" || die "落地目录已存在或无法创建"
+  mv -f "$_tc" "$(_landing_dir "$_name")/wg.conf" || die "无法保存新落地配置"
   _lst_set "$_name" PORTS "$PORTS"; _lst_set "$_name" EP_FAM "$_new_fam"; _lst_set "$_name" EP_MARK ""
   pick_gateway_ports "$_name"
   _old_landings="$LANDINGS"
@@ -3471,7 +3638,7 @@ do_add_landing() { # do_add_landing [名字]：再加一份 WireGuard 配置（�
     _unlock
     die "新落地生成的网关配置没通过检查，已撤销添加。"
   fi
-  mv -f "$GW_JSON.new" "$GW_JSON"; chmod 600 "$GW_JSON"
+  mv -f "$GW_JSON.new" "$GW_JSON" && chmod 600 "$GW_JSON" || die "无法写入网关配置"
   if ! start_and_check_gateway "$_name"; then
     warn "新落地的网关启动失败，撤销这次添加。"
     _has ip && kernel_down "$_name"
@@ -3491,6 +3658,19 @@ do_add_landing() { # do_add_landing [名字]：再加一份 WireGuard 配置（�
   info "落地 $_name 已添加：端口 $(_lst_get "$_name" PORTS) 走 $_name，出口 IP：${WIP:-（暂时没测通）}"
 }
 
+_restart_or_restore() {
+  if (_LOCKED=0; gen_gateway) && gw_restart && gw_wait "$1"; then
+    rm -rf "$2"
+    return 0
+  fi
+  rm -f "$GW_JSON.new"
+  _has ip && kernel_down
+  _update_rollback "$2"
+  gw_restart && gw_wait "$LND" || die "已还原配置，但网关未启动，请检查服务日志和 $2"
+  apply_all apply 1
+  die "网关校验或启动失败，已恢复原配置。备份目录：$2"
+}
+
 do_del_landing() { # do_del_landing <名字> [-y]：删掉一个落地，它的端口恢复成不走 WireGuard
   load_all; find_jq || die "找不到 jq"; INIT=$(st_get INIT)
   _name="$1"
@@ -3506,6 +3686,9 @@ do_del_landing() { # do_del_landing <名字> [-y]：删掉一个落地，它的�
     case "$ANS" in y|Y|yes|YES) ;; *) say "已取消。"; return 0 ;; esac
   fi
   _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
+  [ "$LANDINGS" = "$(_landing_names)" ] || die "落地列表已变化，请重试。"
+  _saved=$(mktemp -d "$WGL_DIR/before-delete.XXXXXX") || die "无法创建备份"
+  _snapshot "$_saved" || die "删除前备份失败，已停止"
   step "[1/3] 恢复这个落地的节点端口"
   _lst_set "$_name" PORTS ""
   PORTS=$(_all_ports)
@@ -3521,10 +3704,8 @@ do_del_landing() { # do_del_landing <名字> [-y]：删掉一个落地，它的�
   st_set LANDINGS "${_rest# }"
   LANDINGS="${_rest# }"
   LND="${LANDINGS%% *}"
-  gen_gateway
   step "[3/3] 重启网关"
-  gw_restart
-  gw_wait "$LND" || warn "网关重启后没起来，试试 wg-luodi restart"
+  _restart_or_restore "$LND" "$_saved"
   _unlock
   log "删除落地 $_name"
   info "落地 $_name 已删除，它的端口现在用服务器平时的出口。"
@@ -3566,15 +3747,17 @@ do_rename_landing() { # do_rename_landing <旧> <新>：给落地改名（网关
   _landing_valid "$_new" || die "新名字不对：只能用小写字母、数字和 -，最多 12 个字符，还至少要含一个字母。"
   case " $LANDINGS " in *" $_new "*) die "已经有落地 $_new 了。" ;; esac
   _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
-  _has ip && kernel_down "$_old"   # 旧网卡名（wg-<旧>）不用了，先拆掉；新网卡在网关重启时重建
-  mv "$(_landing_dir "$_old")" "$(_landing_dir "$_new")"
+  [ "$LANDINGS" = "$(_landing_names)" ] || die "落地列表已变化，请重试。"
+  [ ! -e "$(_landing_dir "$_new")" ] || die "新名字的目录已存在"
+  _saved=$(mktemp -d "$WGL_DIR/before-rename.XXXXXX") || die "无法创建备份"
+  _snapshot "$_saved" || die "改名前备份失败，已停止"
+  mv "$(_landing_dir "$_old")" "$(_landing_dir "$_new")" || die "落地目录改名失败"
+  _has ip && kernel_down "$_old"
   _nl=""; for _n in $LANDINGS; do if [ "$_n" = "$_old" ]; then _nl="$_nl $_new"; else _nl="$_nl $_n"; fi; done
   st_set LANDINGS "${_nl# }"
   LANDINGS="${_nl# }"
   LND="${LANDINGS%% *}"
-  gen_gateway
-  gw_restart
-  gw_wait "$_new" || warn "网关重启后没起来，试试 wg-luodi restart"
+  _restart_or_restore "$_new" "$_saved"
   PORTS=$(_all_ports)
   step "更新节点（出站 tag 从 wg-luodi-$_old 换成 wg-luodi-$_new）"
   apply_all apply 1
@@ -3599,18 +3782,21 @@ do_mode() { # do_mode auto|kernel|userspace
   check_endpoint
   choose_mode "$_req"
   _lock 60 || die "另一个 wg-luodi 正在运行，请稍后再试。"
-  # 先按旧模式停掉网关（会拆掉旧网卡），再换配置启动
+  _saved=$(mktemp -d "$WGL_DIR/before-mode.XXXXXX") || die "无法创建备份"
+  _snapshot "$_saved" || die "切换前备份失败，已停止"
   case "$INIT" in systemd) systemctl stop wg-luodi.service >/dev/null 2>&1 ;; openrc) rc-service wg-luodi stop >/dev/null 2>&1 ;; *) _gw_kill ;; esac
   _has ip && { kernel_down; [ -n "$LANDINGS" ] && kernel_down ""; }
   st_set MODE "$MODE"; st_set REQ_MODE "$_req"
   if [ -n "$LANDINGS" ]; then for _n in $LANDINGS; do _lst_set "$_n" EP_MARK ""; done; else st_set EP_MARK ""; fi
-  gen_gateway
-  start_and_check_gateway; _rc=$?
+  _restart_or_restore "$LND" "$_saved"
+  WIP=$(wg_exit_ip "$LND")
+  if [ -n "$WIP" ]; then info "$(_landing_kind "$LND") 通了，出口 IP：$WIP"
+  else warn "网关已启动，出口暂时没测通。"; fi
   _unlock
   if [ "$MODE" = kernel ] && [ -z "$WIP" ]; then
     say "  内核网卡模式没测通的话，可以先换回无网卡模式：wg-luodi mode userspace"
   fi
-  return $_rc
+  return 0
 }
 
 do_reapply() {
@@ -3648,20 +3834,18 @@ do_uninstall() {
   discover_nodes | while IFS='|' read -r k c st sn b al; do
     [ "$k" = hysteria ] && grep -q '^# wg-luodi begin' "$c" 2>/dev/null && exit 1
     [ "$k" = xray ] || [ "$k" = sing-box ] || continue
-    "$JQ" -e '[.outbounds[]? | select((.tag // "") | test("^wg-luodi(-|$)"))] | length > 0' "$c" >/dev/null 2>&1 && exit 1
+    if grep -q 'wg-luodi' "$c"; then
+      "$JQ" -e '[.outbounds[]? | select((.tag // "") | test("^wg-luodi(-|$)"))] | length == 0' "$c" >/dev/null 2>&1 || exit 1
+    fi
     true   # 这个节点已经干净了（没有这行，最后一个节点干净时循环会返回 1，被误判成“没恢复”）
   done || _bad=1
+  [ "$_bad" = 0 ] || die "节点尚未全部恢复，已暂停卸载，保留网关和 $WGL_DIR/backup。"
   step "[2/3] 删除网关服务"
   remove_services
   _has ip && { kernel_down; [ -n "$(_landing_names)" ] && kernel_down ""; }
   step "[3/3] 删除文件"
   rm -f "$WGL_CMD"
   rm -rf "$WGL_LIB"
-  if [ "$_bad" = 1 ]; then
-    _keep="${HOME:-/root}/wg-luodi-backup-$(date +%Y%m%d%H%M%S)"
-    mkdir -p "$_keep" && cp -rp "$WGL_DIR/backup" "$_keep/" 2>/dev/null
-    warn "有的节点配置没能自动恢复，原始备份留在 $_keep，可以手动还原。"
-  fi
   _unlock
   rm -rf "$WGL_DIR"
   info "卸载完成。系统里装的 jq、curl、wireguard-tools 这些通用小工具没有删（别的程序可能也在用）。"
@@ -3701,7 +3885,7 @@ do_speed() { # do_speed [落地]：测这个落地的速度（不给落地就测
     _raw4=$(_speed_par 4 "$_fam" --interface "$(_landing_iface "$_lnd")")
   fi
   say "  ③ 经本机网关下载（节点实际走的路）…"
-  _w=$(_speed -x "socks5h://$(st_get SOCKS_USER):$(st_get SOCKS_PASS)@127.0.0.1:$(_lget "$_lnd" SOCKS_PORT)")
+  _w=$(_gateway_probe _speed "$(_lget "$_lnd" SOCKS_PORT)")
   say "  ④ 经服务器平时的出口下载…"
   _d=$(_speed)
   say ""
@@ -3709,6 +3893,10 @@ do_speed() { # do_speed [落地]：测这个落地的速度（不给落地就测
   say "  ③ 经网关（节点实际走的路）：${_w:-测不出来} Mbps"
   say "  ④ 服务器平时的出口：${_d:-测不出来} Mbps$(_l2tp_note)"
   say ""
+  if [ "$LANDING_TYPE" = socks5 ]; then
+    [ -n "$_w" ] || warn "SOCKS5 下载失败，无法比较速度。"
+    return 0
+  fi
   _speed_verdict "$_raw" "$_raw4" "$_w" "$_d" | sed 's/^/  结论：/; s/^  结论：    /        /'
 }
 
@@ -3720,15 +3908,15 @@ do_menu() {
     printf "\n${BOLD}wg-luodi 管理菜单${NC}（模式：%s，落地：%s）\n" "$(st_get MODE)" "$(_landings_names_text)"
     say "  1) 查看状态（握手、出口 IP、节点情况）"
     say "  2) 逐个节点实测出口 IP"
-    say "  3) 添加走 WireGuard 的端口"
-    say "  4) 去掉走 WireGuard 的端口"
+    say "  3) 添加走落地的端口"
+    say "  4) 去掉走落地的端口"
     say "  5) 更换某个落地的配置（WireGuard 或 SOCKS5）"
     say "  6) 切换模式（内核网卡 / 无网卡）"
     say "  7) 重新应用（节点被别的脚本重建后用）"
     say "  8) 重启网关"
     say "  9) 卸载（恢复所有节点、删除全部）"
     say "  10) 更新 wg-luodi 到最新版（配置、端口都保留）"
-    say "  11) 测速（WireGuard 和服务器平时的出口对比）"
+    say "  11) 测速（落地和服务器平时的出口对比）"
     say "  12) 添加一个落地（再加一份 WireGuard 或 SOCKS5 配置）"
     say "  13) 删除一个落地"
     say "  14) 落地列表（各落地的端口和出口 IP）"
@@ -3759,13 +3947,13 @@ do_menu() {
 
 usage() {
   cat <<EOF
-wg-luodi $WGL_VERSION —— WireGuard 落地管理
+wg-luodi $WGL_VERSION —— WireGuard / SOCKS5 落地管理
   wg-luodi                 打开中文菜单
   wg-luodi status          查看状态和出口 IP
   wg-luodi test [端口]      逐个节点实测出口 IP
   wg-luodi speed [落地]     测速：WireGuard 和服务器平时的出口对比（不给落地就测第一个）
-  wg-luodi add-port [落地] 端口…   添加走 WireGuard 的端口（只有一个落地时落地名可以省略）
-  wg-luodi del-port [落地] 端口…   去掉走 WireGuard 的端口
+  wg-luodi add-port [落地] 端口…   添加走落地的端口（只有一个落地时落地名可以省略）
+  wg-luodi del-port [落地] 端口…   去掉走落地的端口
   wg-luodi set-conf [落地] [文件|socks5://…]  更换某个落地的配置（支持 WireGuard 或 SOCKS5）
   wg-luodi landings        列出所有落地（名字、端口、出口 IP）
   wg-luodi add-landing [名字]   再加一个落地（支持 WireGuard 和 SOCKS5 混合同时在线）

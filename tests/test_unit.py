@@ -69,6 +69,13 @@ class ConfTest(unittest.TestCase):
         out = self.parse(wg_conf(rand_key(), rand_key(), "[2001:db8::1]:51820")).stdout
         self.assertIn("|2001:db8::1|51820|6|", out)
 
+    def test_prefix_and_address_limits(self):
+        for opts in ({"address": "10.0.0.1/33"}, {"address": "fd01::1/129"},
+                     {"allowed": "0.0.0.0/0,::/129"}, {"address": "10.0.0.1/24/2"},
+                     {"extra": "PersistentKeepalive = 65536"}):
+            self.assertTrue(self.parse(wg_conf(rand_key(), rand_key(), "192.0.2.1:51820", **opts))
+                            .stdout.startswith("ERR|"), opts)
+
     def test_errors(self):
         k1, k2 = rand_key(), rand_key()
         cases = [
@@ -112,7 +119,7 @@ class ConfTest(unittest.TestCase):
     def test_ports(self):
         r = self.sb.source('parse_ports "45192, 50000，60000 50001-50003 045192 ;7"; echo "[$PORTS_OUT]"')
         self.assertIn("[7 45192 50000 50001 50002 50003 60000]", r.stdout)
-        for bad in ("0", "70000", "abc", "5-1", "1000-2000"):
+        for bad in ("0", "70000", "abc", "5-1", "1000-2000", "1-201", "*"):
             r = self.sb.source('parse_ports "%s" || echo "BAD $PARSE_ERR"' % bad)
             self.assertIn("BAD", r.stdout, bad)
 
@@ -207,11 +214,11 @@ class EpMarkTest(unittest.TestCase):
     def test_off_from_older_ping_only_check_is_rechecked(self):
         # 1.1.16 及以前：落地不回 ping 时被迫套在 L2TP 里走（off、EP_CHECK=2），升级后用下载再试一次
         (self.sb.etc / "state").write_text("EP_MARK=off\nEP_CHECK=2\n")
-        r = self.sb.source('MODE=kernel; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
+        r = self.sb.source('MODE=kernel; _owned_link() { return 0; }; _rule_present() { return 0; }; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
                            '_live_sync() { :; }; kernel_ensure; echo "rc=$?"')
         self.assertEqual(r.stdout.split(), ["rc=1"], r.stderr)
         (self.sb.etc / "state").write_text("EP_MARK=149122\nEP_CHECK=2\n")   # 已经直连的不动
-        r = self.sb.source('MODE=kernel; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
+        r = self.sb.source('MODE=kernel; _owned_link() { return 0; }; _rule_present() { return 0; }; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
                            '_live_sync() { :; }; WG_EP_KIND=ip; kernel_ensure; echo "rc=$?"')
         self.assertEqual(r.stdout.split(), ["rc=0"], r.stderr)
 
@@ -275,18 +282,18 @@ class EpMarkTest(unittest.TestCase):
 
     def test_old_choice_is_rechecked_once(self):
         (self.sb.etc / "state").write_text("EP_MARK=off\n")
-        r = self.sb.source('MODE=kernel; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
+        r = self.sb.source('MODE=kernel; _owned_link() { return 0; }; _rule_present() { return 0; }; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
                            '_live_sync() { :; }; kernel_ensure; echo "rc=$?"; st_get EP_MARK')
         self.assertEqual(r.stdout.split(), ["rc=1"], r.stderr)          # 让网关重启、重新选路
         (self.sb.etc / "state").write_text("EP_MARK=off\nEP_CHECK=3\n")
-        r = self.sb.source('MODE=kernel; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
+        r = self.sb.source('MODE=kernel; _owned_link() { return 0; }; _rule_present() { return 0; }; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
                            '_live_sync() { :; }; WG_EP_KIND=ip; kernel_ensure; echo "rc=$?"; st_get EP_MARK')
         self.assertEqual(r.stdout.split(), ["rc=0", "off"], r.stderr)
 
     def test_retry_is_repicked_once_landing_is_back(self):
         # 落地机掉线时记成 retry、先走默认的路；落地机回来后在默认的路上又握上了手，
         # 以前因为“最近有握手”就不再选路，一直套在 L2TP 里走、大包也没试过。
-        stub = ('MODE=kernel; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
+        stub = ('MODE=kernel; _owned_link() { return 0; }; _rule_present() { return 0; }; ip() { case "$*" in "link show"*) return 0;; *"rule show"*) echo "lookup 51888";; *"route show"*) echo default;; esac; }; '
                 '_live_sync() { :; }; WG_EP_KIND=ip; wg() { printf "peer\\t%s\\n" "$HS"; }; ')
         (self.sb.etc / "state").write_text("EP_MARK=retry\nEP_CHECK=3\n")
         r = self.sb.source(stub + 'HS=$(($(date +%s) - 10)); kernel_ensure; echo "rc=$?"; st_get EP_MARK')
@@ -442,14 +449,14 @@ class MultiLandingTest(unittest.TestCase):
             self.assertIn(want, log)
         self.assertNotIn("dev wg-luodi", log)      # 不碰老布局的网卡名
         open(self.sb.env["FAKE_LOG"], "w").close()
-        r = self.sb.source('kernel_down')           # 不给名字：所有落地各拆一张
+        r = self.sb.source('kernel_up uk && kernel_up sg && kernel_down')           # 不给名字：所有落地各拆一张
         self.assertEqual(r.returncode, 0, r.stderr)
         log = self.sb.fake_log()
         for want in ("ip link del dev wg-us", "ip link del dev wg-uk", "ip link del dev wg-sg",
                      "ip -4 rule del fwmark 51888 lookup 51888 pref 5188",
                      "ip -4 rule del fwmark 51890 lookup 51890 pref 5190",
                      "ip -4 rule del fwmark 51891 lookup main pref 5191",
-                     "ip -4 route flush table 51892"):
+                     "ip -4 route del default dev wg-sg table 51892"):
             self.assertIn(want, log)
 
     def test_migrate_legacy(self):
@@ -556,16 +563,96 @@ class MultiLandingTest(unittest.TestCase):
         self.assertFalse((self.sb.etc / "landings" / "jp").exists())
         self.assertIn("LANDINGS=us uk sg", (self.sb.etc / "state").read_text().splitlines())
 
+    def test_foreign_interface_and_table_are_not_modified(self):
+        r = self.sb.source("""
+            ip() {
+                case "$*" in
+                    "link show dev wg-us") return 0 ;;
+                    "-o link show dev wg-us") echo "alias unrelated"; return 0 ;;
+                    *) command ip "$@" ;;
+                esac
+            }
+            MODE=kernel; kernel_down us; kernel_up us
+        """)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotRegex(self.sb.fake_log(), r"link del|route (flush|del|replace)|rule del")
+        r = self.sb.source('MODE=kernel; kernel_up us', {"WGL_TABLE": "254"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("link add", self.sb.fake_log())
+
+    def test_no_deletion_during_probe_failure(self):
+        r = self.sb.source("kernel_probe", {"FAKE_NO_KMOD": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("link del", self.sb.fake_log())
+
+    def test_exact_rule_match(self):
+        for pref, mark, table, expected in ((5188, "0xcab0", 51888, 0), (5188, "51888", 51888, 0),
+                                            (5188, "0xcab0", 518880, 1), (5189, "0xcab0", 51888, 1),
+                                            (5188, "0xcab1", 51888, 1)):
+            rule = f"{pref}: from all fwmark {mark} lookup {table}\n"
+            r = self.sb.source("_rule_present 4 51888 51888 5188", {"FAKE_IP_RULES": rule})
+            self.assertEqual(r.returncode, expected, rule)
+
+    def test_sha_mismatch_or_missing_tool_rejects_archive(self):
+        for value in ("", "b" * 64):
+            r = self.sb.source(r"""
+                _gh_dl() { printf 'invalid' > "$2"; }
+                _sha256() { printf '%s' "$HASH"; }
+                tar() { echo EXTRACTED; }
+                _sb_fetch 1.14.10 amd64 ''
+            """, {"HASH": value})
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("EXTRACTED", r.stdout)
+            self.assertNotIn("校验通过", r.stdout)
+            self.assertFalse(list(self.sb.lib.glob(".dl-sb.*")))
+
+    def test_backup_failure_preserves_yaml(self):
+        cfg = make_node(self.sb, 1, "hysteria", 'listen: ":31001"\n')
+        before = cfg.read_bytes()
+        r = self.sb.source('backup_cfg() { return 1; }; load_all; '
+                           'apply_one hysteria "$XN_NODES/1/config.yaml" none - - "" apply 0')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(cfg.read_bytes(), before)
+
+    def test_partial_yaml_marker_stops_uninstall(self):
+        cfg = make_node(self.sb, 1, "hysteria", 'listen: ":31001"\n# wg-luodi begin\ncustom: 1\n')
+        before = cfg.read_bytes()
+        r = self.sb.run(["uninstall", "-y"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("暂停卸载", r.stderr)
+        self.assertEqual(cfg.read_bytes(), before)
+        self.assertTrue(self.sb.etc.exists())
+
+    def test_set_conf_rolls_back_on_failed_restart_even_when_offline(self):
+        f = self.sb.etc / "landings/us/wg.conf"
+        before = f.read_bytes()
+        (self.sb.etc / "gw.json").write_text("{}")
+        fake = self.sb.lib / "sing-box"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        r = self.sb.source('gw_active() { return 1; }; gw_restart() { return 1; }; '
+                           'do_set_conf us', {"WG_CONF_FILE": "socks5://192.0.2.1:1080"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(f.read_bytes(), before)
+        self.assertEqual((self.sb.etc / "gw.json").read_text(), "{}")
+        self.assertIn("自动换回旧配置", r.stdout, r.stderr)
+
+    def test_systemd_hooks_and_services(self):
+        sd = Path(self.sb.env["WGL_SD"])
+        sd.mkdir()
+        r = self.sb.source('systemctl() { echo "systemd 252"; }; INIT=systemd; install_services')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("OnUnitActiveSec=2min", (sd / "wg-luodi-watch.timer").read_text())
+        for unit in ("xray-node", "singbox-node", "hysteria-node"):
+            hook = sd / (unit + "@.service.d") / "wg-luodi.conf"
+            self.assertIn(f"ExecStartPre=-+{self.sb.cmd} hook %i", hook.read_text())
+        self.sb.source("INIT=systemd; remove_services")
+        self.assertFalse(list(sd.iterdir()))
+
     def test_sb_fetch_ignores_null_digest(self):
         # GitHub API 里 digest 为 null 时不能当成真实 sha256 导致误报校验失败
         api = '{"assets":[{"name":"sing-box-1.14.2-linux-amd64.tar.gz","digest":null},{"name":"other.tar.gz","digest":"sha256:' + 'a' * 64 + '"}]}'
-        code = (
-            '_asset="sing-box-1.14.2-linux-amd64.tar.gz"\n'
-            '_want=$(printf "%s" "$API" | tr \',{}\' \'\\n\\n\\n\' | awk -v a="\\"${_asset}\\"" \'\n'
-            '  index($0, "\\"name\\"") { hit = (index($0, a) > 0); next }\n'
-            '  hit && index($0, "\\"digest\\"") && index($0, "sha256:") { sub(/.*sha256:/, ""); gsub(/[^0-9A-Fa-f].*/, ""); if (length($0) == 64) print tolower($0); exit }\')\n'
-            'echo "WANT=[$_want]"\n'
-        )
+        code = 'echo "WANT=[$(_sb_digest sing-box-1.14.2-linux-amd64.tar.gz "$API")]"'
         r = self.sb.source(code, {"API": api})
         self.assertEqual(r.stdout.strip(), "WANT=[]", r.stderr)
 
@@ -876,7 +963,7 @@ class MultiPatchTest(unittest.TestCase):
         conf = self.sb.tmp / "sg.conf"
         conf.write_text(wg_conf(rand_key(), rand_key(), "1.2.3.4:51820"))
         cfg = make_node(self.sb, 7, "xray", xray_ss(31009, ss_key()))
-        r = self.sb.source('do_add_landing sg; echo "RC=$?"',
+        r = self.sb.source('wg_exit_ip() { return 1; }; do_add_landing sg; echo "RC=$?"',
                            {"WG_CONF_FILE": str(conf), "WG_PORTS": "31009"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("LANDINGS=us uk sg", (self.sb.etc / "state").read_text())
@@ -887,7 +974,7 @@ class MultiPatchTest(unittest.TestCase):
         gw = json.loads((self.sb.etc / "gw.json").read_text())
         self.assertIn("wg-sg", [e["tag"] for e in gw["endpoints"]])
         # 再加一次同名落地：报错
-        r = self.sb.source('do_add_landing sg; echo "RC=$?"',
+        r = self.sb.source('wg_exit_ip() { return 1; }; do_add_landing sg; echo "RC=$?"',
                            {"WG_CONF_FILE": str(conf), "WG_PORTS": "31010"})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("已经有落地 sg", r.stdout + r.stderr)
@@ -948,12 +1035,10 @@ class Socks5Test(unittest.TestCase):
         )
 
     def test_parse_auth_and_remark(self):
-        uri = "socks5://1e76adcae9514f5a:2ff9c73147f03500f31c8c5d50a751ae@108.165.12.217:59517#无限-1Socks5\n"
+        user, password = uuid.uuid4().hex[:16], uuid.uuid4().hex
+        uri = f"socks5://{user}:{password}@192.0.2.7:59517#测试-1Socks5\n"
         out = self.parse(uri).stdout.strip().split("|")
-        self.assertEqual(out, [
-            "OK", "socks5", "108.165.12.217", "59517", "4",
-            "1e76adcae9514f5a", "2ff9c73147f03500f31c8c5d50a751ae", "无限-1Socks5",
-        ])
+        self.assertEqual(out, ["OK", "socks5", "192.0.2.7", "59517", "4", user, password, "测试-1Socks5"])
 
     def test_parse_variants(self):
         # 无认证、域名、带路径和查询参数
@@ -972,6 +1057,12 @@ class Socks5Test(unittest.TestCase):
             ("socks5://1.2.3.4:70000\n", "端口"),
             ("socks5://2001:db8::1:1080\n", "方括号"),
             ("socks5://bad host:1080\n", "地址"),
+            ("socks5://300.0.0.1:1080", "地址"),
+            ("socks5://[123::456::789]:1080", "地址"),
+            ("socks5://[::1]suffix:1080", "地址"),
+            ("socks5://[::::]:1080", "地址"),
+            ("socks5://user:%00@localhost:1080", "控制字符"),
+            ("socks5://localhost:1080#%1B", "控制字符"),
         ):
             out = self.parse(bad).stdout
             self.assertTrue(out.startswith("ERR|"), (bad, out))
@@ -1005,7 +1096,7 @@ class Socks5Test(unittest.TestCase):
     def test_gw_json_socks5_standalone(self):
         self.sb.etc.mkdir(exist_ok=True)
         (self.sb.etc / "state").write_text("MODE=userspace\nLANDINGS=s5a s5b\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
-        self._add_landing("s5a", "socks5://alice:secret@108.165.12.217:59517#无限-1Socks5\n", 41001, 41002, "31001")
+        self._add_landing("s5a", "socks5://alice:secret@192.0.2.7:59517#无限-1Socks5\n", 41001, 41002, "31001")
         self._add_landing("s5b", "socks5://proxy.example.com:1080\n", 41003, 41004, "31002")
         out = self.sb.etc / "gw.json"
         r = self.sb.source('MODE=userspace; write_gw_json "%s"' % out)
@@ -1014,7 +1105,7 @@ class Socks5Test(unittest.TestCase):
         self.assertNotIn("endpoints", g)
         obs = {o["tag"]: o for o in g["outbounds"]}
         self.assertEqual(obs["s5-s5a"]["type"], "socks")
-        self.assertEqual(obs["s5-s5a"]["server"], "108.165.12.217")
+        self.assertEqual(obs["s5-s5a"]["server"], "192.0.2.7")
         self.assertEqual(obs["s5-s5a"]["server_port"], 59517)
         self.assertEqual(obs["s5-s5a"]["version"], "5")
         self.assertEqual(obs["s5-s5a"]["username"], "alice")
@@ -1065,7 +1156,9 @@ class Socks5Test(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OK", r.stdout)
         # 没有为 SOCKS5 落地创建 WireGuard 网卡
-        ip_log = (self.sb.tmp / "ip.log").read_text() if (self.sb.tmp / "ip.log").exists() else ""
+        ip_log = self.sb.fake_log()
+        self.assertNotIn("link del", ip_log)
+        self.assertNotIn("route flush", ip_log)
         self.assertNotIn("type wireguard", ip_log)
 
 

@@ -7,15 +7,40 @@ permissions:
 jobs:
   shell-and-unit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 18
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y shellcheck jq iputils-ping
+        run: sudo apt-get update -qq && sudo apt-get install -y shellcheck jq iputils-ping busybox-static
       - name: Shell checks
         run: |
           sh -n wg-luodi.sh
+          busybox sh -n wg-luodi.sh
           shellcheck -S warning wg-luodi.sh
-      - name: Unit tests (dash as sh)
+      - name: Fetch and verify Linux test binaries
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/wgl-bin"
+          cd "$RUNNER_TEMP/wgl-bin"
+          curl -fsSL --retry 3 --max-time 120 -o sb.tar.gz https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-linux-amd64.tar.gz
+          curl -fsSL --retry 3 --max-time 120 -o xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          curl -fsSL --retry 3 --max-time 120 -o hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.1/hysteria-linux-amd64
+          sha256sum -c <<'HASHES'
+          735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef  sb.tar.gz
+          b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip
+          365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115  hysteria
+          HASHES
+          tar -xzf sb.tar.gz --strip-components=1 sing-box-1.14.10-linux-amd64/sing-box
+          unzip -q xray.zip xray
+          chmod 755 sing-box xray hysteria
+          echo "WGL_TEST_BIN=$PWD" >> "$GITHUB_ENV"
+      - name: Unit and end-to-end tests (dash as sh)
         working-directory: tests
-        run: python3 -m unittest -v test_unit test_e2e
+        run: |
+          python3 - <<'PY'
+          import sys, unittest
+          result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover("."))
+          sys.exit(not result.wasSuccessful() or bool(result.skipped) or not result.testsRun)
+          PY

@@ -1,2 +1,13 @@
 __pycache__/
 *.pyc
+.env
+*.log
+*.key
+*.pem
+wg.conf*
+gw.json*
+*.wgl-*
+/state
+/landings/
+/backup/
+/update-backup/

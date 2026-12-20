@@ -10,7 +10,6 @@
 """
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -41,7 +40,19 @@ class E2E(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.sb = sb = Sandbox()
+        cls.procs = []
+        cls.land = None
+        cls.addClassCleanup(cls.cleanup)
         cls.ip = box_ip()
+        # 不依赖外部 IP 查询、测速服务或 GitHub 更新接口。
+        stub = sb.stubs / "curl"
+        stub.write_text("""#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in https://*) exit 7 ;; esac
+done
+exec "$HOME/tools/curl" "$@"
+""")
+        stub.chmod(0o755)
         cls.e1, cls.e2 = free_port(), free_port()
         (sb.tmp / "echo.py").write_text(ECHO)
         for port, body in ((cls.e1, SERVER_IP), (cls.e2, WG_IP)):
@@ -49,7 +60,6 @@ class E2E(unittest.TestCase):
         cls.land_port = free_port()
         cls.land_priv, cls.land_pub = wg_keypair()
         cls.cli_priv, cls.cli_pub = wg_keypair()
-        cls.land = None
         cls.start_landing(cls.cli_pub)
         subprocess.run(["cp", BIN + "/sing-box", str(sb.lib / "sing-box")], check=True)
         sb.env["WGL_IP_URLS"] = "http://%s:%d/" % (cls.ip, cls.e1)
@@ -67,6 +77,28 @@ class E2E(unittest.TestCase):
         cls.cfg[3] = make_node(sb, 3, "hysteria", hy2_yaml(cls.p[3], nd3, os.urandom(16).hex(), os.urandom(16).hex()))
         cls.cfg[4] = make_node(sb, 4, "sing-box", sb_anytls_reality(cls.p[4], os.urandom(8).hex(), rpriv, "c3d4"))
         cls.cfg[5] = make_node(sb, 5, "xray", xray_vmess_ws(cls.p[5], str(uuid.uuid4()), "/v"))
+        # 只向本次测试的回显地址放行，避免 Xray 默认的私网限制影响直连断言。
+        for n in (2, 5):
+            cfg = json.loads(cls.cfg[n].read_text())
+            cfg["outbounds"][0]["settings"] = {"finalRules": [
+                {"action": "allow", "ip": [cls.ip + "/32"], "port": cls.e1},
+                {"action": "block"},
+            ]}
+            cls.cfg[n].write_text(json.dumps(cfg, indent=2) + "\n")
+        # REALITY 握手也在本机完成，无需外网 TLS 服务。
+        tls_port = free_port()
+        cls.procs.append(subprocess.Popen(
+            ["openssl", "s_server", "-accept", f"127.0.0.1:{tls_port}", "-www", "-alpn", "h2,http/1.1",
+             "-cert", str(nd3 / "cert.pem"), "-key", str(nd3 / "key.pem")],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        for n in (1, 4):
+            cfg = json.loads(cls.cfg[n].read_text())
+            inbound = cfg["inbounds"][0]
+            if n == 1:
+                inbound["streamSettings"]["realitySettings"]["dest"] = f"127.0.0.1:{tls_port}"
+            else:
+                inbound["tls"]["reality"]["handshake"] = {"server": "127.0.0.1", "server_port": tls_port}
+            cls.cfg[n].write_text(json.dumps(cfg, indent=2) + "\n")
         cls.orig = {k: v.read_bytes() for k, v in cls.cfg.items()}
         for n in range(1, 6):
             r = subprocess.run(["rc-service", "xray-node-%d" % n, "start"], env=cls.envp(), capture_output=True, text=True)
@@ -100,10 +132,11 @@ class E2E(unittest.TestCase):
         time.sleep(1)
 
     @classmethod
-    def tearDownClass(cls):
+    def cleanup(cls):
         for p in cls.procs + [cls.land]:
             if p:
                 p.terminate()
+                p.wait(timeout=10)
         cls.sb.cleanup()
 
     def conf_file(self, priv, name="wg.conf"):
@@ -252,7 +285,7 @@ class E2E(unittest.TestCase):
         self.assertNotIn("0.9.", ver)
         self.assertEqual(conf_before, (sb.etc / "landings" / "default" / "wg.conf").read_bytes())
         self.assertEqual(snap, {k: v.read_bytes() for k, v in self.cfg.items()})
-        self.assertFalse((sb.etc / "update-backup").exists())
+        self.assertFalse(list(sb.etc.glob("update-backup*")))
         r = sb.run_cmd(["test"], timeout=400)
         self.check_test_output(r.stdout, [p[1], p[3], p[4], p[6]], [p[2], p[5]])
 
@@ -275,6 +308,35 @@ class E2E(unittest.TestCase):
         self.assertEqual(st_before, st_path.read_bytes())
         r = sb.run_cmd(["test"], timeout=400)
         self.check_test_output(r.stdout, [p[1], p[3], p[4], p[6]], [p[2], p[5]])
+
+        # 9e. 真实的带认证 SOCKS5 上游与 WireGuard 混用。两个出口用不同回显端口。
+        upstream, echo = free_port(), free_port()
+        password = uuid.uuid4().hex
+        proxy_ip = "198.51.100.8"
+        self.procs.append(subprocess.Popen(
+            [sys.executable, str(sb.tmp / "echo.py"), self.ip, str(echo), proxy_ip]))
+        remote = sb.tmp / "socks.json"
+        remote.write_text(json.dumps({
+            "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": upstream,
+                          "users": [{"username": "test", "password": password}]}],
+            "outbounds": [{"type": "direct", "tag": "out"}],
+            "route": {"rules": [{"port": self.e1, "action": "route-options", "override_port": echo}],
+                      "final": "out"},
+        }))
+        self.procs.append(subprocess.Popen([BIN + "/sing-box", "run", "-c", str(remote)],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        time.sleep(1)
+        uri = sb.tmp / "proxy.conf"
+        uri.write_text(f"socks5://test:{password}@127.0.0.1:{upstream}\n")
+        r = sb.run_cmd(["add-landing", "proxy"], {"WG_CONF_FILE": str(uri), "WG_PORTS": str(p[5])})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SOCKS5 通了", r.stdout)
+        self.assertIn(proxy_ip, r.stdout)
+        self.assertNotIn(password, r.stdout + r.stderr)
+        r = sb.run_cmd(["test", str(p[5])])
+        self.assertIn(f"出口 {proxy_ip} = SOCKS5 ✔", r.stdout)
+        self.assertIn(f"落地 default 的 WireGuard 出口 IP：{WG_IP}", r.stdout)
+        self.assertNotIn("没测通", r.stdout)
 
         # ---- 10. 卸载：所有节点配置逐字节还原，文件全部删掉，节点还在正常跑 ----
         r = sb.run_cmd(["uninstall", "-y"], timeout=300)
