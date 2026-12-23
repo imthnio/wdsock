@@ -3147,7 +3147,7 @@ pick_gateway_ports() { # pick_gateway_ports [落地]
 
 # 生成网关配置并用 sing-box 自己检查一遍，通过了才替换
 gen_gateway() {
-  write_gw_json "$GW_JSON.new" || die "生成网关配置失败"
+  write_gw_json "$GW_JSON.new" || { rm -f "$GW_JSON.new"; die "生成网关配置失败"; }
   _ce=$("$SB" check -c "$GW_JSON.new" 2>&1) || { rm -f "$GW_JSON.new"; die "网关配置没通过检查：$(printf '%s' "$_ce" | tail -n 3 | tr '\n' ' ')"; }
   mv -f "$GW_JSON.new" "$GW_JSON" && chmod 600 "$GW_JSON" || die "无法写入网关配置"
 }
@@ -3196,7 +3196,8 @@ _ver_gt() {
 
 # 先换成临时文件再改名，正在运行的程序也能安全替换
 _put() { # _put <来源> <目标>
-  cp -p "$1" "$2.tmp" 2>/dev/null && mv -f "$2.tmp" "$2"
+  cp -p "$1" "$2.tmp" 2>/dev/null && mv -f "$2.tmp" "$2" && return 0
+  rm -f "$2.tmp"; return 1
 }
 
 # 看看 sing-box 有没有新正式版；有就下载好放在 "$SB.new"（先不替换）。下载失败不要紧，继续用旧的。
@@ -3623,7 +3624,7 @@ do_set_conf() { # do_set_conf [落地] [文件]：换某个落地的 WireGuard �
   chmod 600 "$_tc" && mv -f "$_tc" "$_cf" || die "无法替换配置"
   _lset "$_lnd" EP_FAM "$_new_fam"; _lset "$_lnd" EP_MARK ""
   if ! write_gw_json "$GW_JSON.new" || ! "$SB" check -c "$GW_JSON.new" >/dev/null 2>&1; then
-    mv -f "$_cf.prev" "$_cf"; _lset "$_lnd" EP_FAM "$_old_fam"; _lset "$_lnd" EP_MARK "$_old_epm"; _lset "$_lnd" EP_MTU "$_old_epmtu"; rm -f "$GW_JSON.new"; _unlock
+    mv -f "$_cf.prev" "$_cf"; _lset "$_lnd" EP_FAM "$_old_fam"; _lset "$_lnd" EP_MARK "$_old_epm"; _lset "$_lnd" EP_MTU "$_old_epmtu"; rm -f "$GW_JSON.new" "$GW_JSON.prev"; _unlock
     die "新配置生成的网关配置没通过检查，已换回旧配置。"
   fi
   if ! mv -f "$GW_JSON.new" "$GW_JSON" || ! start_and_check_gateway "$_lnd" ||

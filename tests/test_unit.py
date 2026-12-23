@@ -637,6 +637,19 @@ class MultiLandingTest(unittest.TestCase):
         self.assertEqual((self.sb.etc / "gw.json").read_text(), "{}")
         self.assertIn("自动换回旧配置", r.stdout, r.stderr)
 
+    def test_set_conf_check_failure_cleans_temp_gw_files(self):
+        f = self.sb.etc / "landings/us/wg.conf"
+        before = f.read_bytes()
+        (self.sb.etc / "gw.json").write_text("{}")
+        fake = self.sb.lib / "sing-box"
+        fake.write_text("#!/bin/sh\nexit 1\n")
+        fake.chmod(0o755)
+        r = self.sb.source('do_set_conf us', {"WG_CONF_FILE": "https://proxy.example.com:7161"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(f.read_bytes(), before)
+        self.assertFalse((self.sb.etc / "gw.json.new").exists())
+        self.assertFalse((self.sb.etc / "gw.json.prev").exists())
+
     def test_systemd_hooks_and_services(self):
         sd = Path(self.sb.env["WGL_SD"])
         sd.mkdir()
