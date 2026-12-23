@@ -1685,7 +1685,8 @@ write_gw_json() { # write_gw_json <输出文件>
         servers: (
           [ $landings[] |
             if is_proxy then
-              { type: "tcp", tag: .ntag, server: .dns, detour: .wtag }
+              # HTTP/HTTPS 及部分 SOCKS5 代理会拦截 53 端口，走 443 端口的 DoH（仍经代理出站，不泄露 DNS）
+              { type: "https", tag: .ntag, server: .dns, detour: .wtag }
             else
               ({ type: "udp", tag: .ntag, server: .dns }
                + (if $mode == "kernel" then { bind_interface: .iface, routing_mark: .mark } else { detour: .wtag } end))
@@ -3083,7 +3084,7 @@ do_test() { # do_test [端口]
         if [ -z "$_got" ]; then
           _res="${RED}没测通${NC}（节点没响应或这条路不通）"
         elif [ "$_should" != 直连 ] && [ -n "$_wip" ] && [ "$_got" = "$_wip" ]; then _res="${GREEN}出口 $_got = $_should ✔${NC}${_pl:+（落地 $_pl）}"
-        elif [ "$_should" = 直连 ] && [ "$_got" = "$_sip" ]; then
+        elif [ "$_should" = 直连 ] && { [ "$_got" = "$_sip" ] || { case "$_got" in *:*) _sip6=${_sip6:-$(ip_via -x "" -6)}; [ -n "$_sip6" ] && [ "$_got" = "$_sip6" ] ;; *) false ;; esac; }; }; then
           _res="${GREEN}出口 $_got = 服务器平时的出口 IP ✔${NC}"
         elif [ "$_should" = 直连 ] && [ -z "$_sip" ]; then
           _res="出口 $_got，服务器出口未知，无法核对"

@@ -1132,9 +1132,9 @@ class Socks5Test(unittest.TestCase):
         # 无认证时不含 username / password 字段
         self.assertNotIn("username", obs["s5-s5b"])
         self.assertNotIn("password", obs["s5-s5b"])
-        # DNS 使用 TCP 走 SOCKS5 出站，且含 local 解析代理域名
+        # DNS 使用 DoH（443 端口）走 SOCKS5 出站（避免代理拦截 53 端口），且含 local 解析代理域名
         dns_svrs = {s["tag"]: s for s in g["dns"]["servers"]}
-        self.assertEqual(dns_svrs["wg-dns-s5a"]["type"], "tcp")
+        self.assertEqual(dns_svrs["wg-dns-s5a"]["type"], "https")
         self.assertEqual(dns_svrs["wg-dns-s5a"]["detour"], "s5-s5a")
         self.assertIn("local", dns_svrs)
         # 入站不强制本地 resolve（让域名直接交给上游 SOCKS5 解析）
@@ -1227,7 +1227,7 @@ class Socks5Test(unittest.TestCase):
         self.assertNotIn("tls", obs["http-ht"])
         self.assertEqual(obs["https-hip"]["tls"], {"enabled": True})
         dns_svrs = {s["tag"]: s for s in g["dns"]["servers"]}
-        self.assertEqual(dns_svrs["wg-dns-hp"]["type"], "tcp")
+        self.assertEqual(dns_svrs["wg-dns-hp"]["type"], "https")
         self.assertEqual(dns_svrs["wg-dns-hp"]["detour"], "https-hp")
         self.assertIn("local", dns_svrs)
         self.assertFalse(any(x.get("action") == "resolve" for x in g["route"]["rules"]))
