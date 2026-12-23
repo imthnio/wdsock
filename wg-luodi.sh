@@ -75,7 +75,7 @@ export PATH
 # 本脚本写出的文件默认只有 root 能读（里面有钥匙）。
 umask 077
 
-WGL_VERSION="1.2.2"
+WGL_VERSION="1.2.3"
 
 # ---------- 1. 文件放在哪里 ----------
 # 所有路径都能用同名环境变量改（测试时用），正常使用不用管。
@@ -856,8 +856,21 @@ ensure_singbox() {
 # 只用第一个 [Peer]。检查必填项：PrivateKey、Address、PublicKey、Endpoint、AllowedIPs。
 _is_socks5_uri() {
   case "$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
-    socks5://*|socks5h://*|socks://*) return 0 ;;
+    socks5://*|socks5h://*|socks://*|http://*|https://*) return 0 ;;
     *) return 1 ;;
+  esac
+}
+_is_proxy_type() {
+  case "${1:-}" in
+    socks5|http|https) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+_proxy_label() {
+  case "${1:-}" in
+    http) printf 'HTTP' ;;
+    https) printf 'HTTPS' ;;
+    *) printf 'SOCKS5' ;;
   esac
 }
 _url_decode() {
@@ -885,10 +898,16 @@ _url_decode() {
   esac
 }
 
-_parse_socks5() { # _parse_socks5 <单行链接>：解析 socks5://[user[:pass]@]host:port[#备注]
+_parse_socks5() { # _parse_socks5 <单行链接>：解析 socks5/http/https://[user[:pass]@]host[:port][#备注]
+  _s5_scheme=$(printf '%s' "${1%%://*}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  case "$_s5_scheme" in
+    http) _p_type=http; _p_label=HTTP; _p_defport=80 ;;
+    https) _p_type=https; _p_label=HTTPS; _p_defport=443 ;;
+    *) _p_type=socks5; _p_label=SOCKS5; _p_defport="" ;;
+  esac
   _s5_rest="${1#*://}"
   if printf '%s' "$_s5_rest" | grep -Eiq '%(0[0-9a-f]|1[0-9a-f]|7f)|[[:cntrl:]]'; then
-    PARSE_ERR="SOCKS5 链接不能包含控制字符"; return 1
+    PARSE_ERR="$_p_label 链接不能包含控制字符"; return 1
   fi
   case "$_s5_rest" in
     *'#'*) S5_NAME=$(_url_decode "${_s5_rest#*#}"); _s5_rest="${_s5_rest%%#*}" ;;
@@ -906,23 +925,35 @@ _parse_socks5() { # _parse_socks5 <单行链接>：解析 socks5://[user[:pass]@
       esac ;;
     *) S5_USER=""; S5_PASS=""; _s5_hp="$_s5_rest" ;;
   esac
-  [ -n "$_s5_hp" ] || { PARSE_ERR="SOCKS5 链接缺少地址和端口，格式如 socks5://用户:密码@地址:端口"; return 1; }
+  [ -n "$_s5_hp" ] || { PARSE_ERR="$_p_label 链接缺少地址和端口，格式如 ${_s5_scheme}://用户:密码@地址:端口"; return 1; }
   case "$_s5_hp" in
     \[*\]:*) WG_EP_HOST=${_s5_hp#\[}; WG_EP_HOST=${WG_EP_HOST%%\]*}; WG_EP_PORT=${_s5_hp##*\]:}
       [ "[$WG_EP_HOST]:$WG_EP_PORT" = "$_s5_hp" ] && _is_ip6 "$WG_EP_HOST" || { PARSE_ERR="IPv6 地址格式不对"; return 1; } ;;
-    *:*:*) PARSE_ERR="SOCKS5 地址是 IPv6 时要加方括号，比如 socks5://[2001:db8::1]:1080，现在是 $_s5_hp"; return 1 ;;
+    \[*\])
+      if [ -n "$_p_defport" ]; then
+        WG_EP_HOST=${_s5_hp#\[}; WG_EP_HOST=${WG_EP_HOST%%\]}; WG_EP_PORT="$_p_defport"
+        [ "[$WG_EP_HOST]" = "$_s5_hp" ] && _is_ip6 "$WG_EP_HOST" || { PARSE_ERR="IPv6 地址格式不对"; return 1; }
+      else
+        PARSE_ERR="$_p_label 链接缺少端口，格式如 ${_s5_scheme}://用户:密码@地址:端口，现在是 $_s5_hp"; return 1
+      fi ;;
+    *:*:*) PARSE_ERR="$_p_label 地址是 IPv6 时要加方括号，比如 ${_s5_scheme}://[2001:db8::1]:${_p_defport:-1080}，现在是 $_s5_hp"; return 1 ;;
     *:*) WG_EP_HOST=${_s5_hp%:*}; WG_EP_PORT=${_s5_hp##*:} ;;
-    *) PARSE_ERR="SOCKS5 链接缺少端口，格式如 socks5://用户:密码@地址:端口，现在是 $_s5_hp"; return 1 ;;
+    *)
+      if [ -n "$_p_defport" ]; then
+        WG_EP_HOST="$_s5_hp"; WG_EP_PORT="$_p_defport"
+      else
+        PARSE_ERR="$_p_label 链接缺少端口，格式如 ${_s5_scheme}://用户:密码@地址:端口，现在是 $_s5_hp"; return 1
+      fi ;;
   esac
-  _port_ok "$WG_EP_PORT" || { PARSE_ERR="SOCKS5 的端口 $WG_EP_PORT 不对。"; return 1; }
+  _port_ok "$WG_EP_PORT" || { PARSE_ERR="$_p_label 的端口 $WG_EP_PORT 不对。"; return 1; }
   WG_EP_PORT=$(printf '%s' "$WG_EP_PORT" | sed 's/^0*//')
   if _is_ip4 "$WG_EP_HOST"; then WG_EP_KIND=4
   elif _is_ip6 "$WG_EP_HOST"; then WG_EP_KIND=6
   elif printf '%s' "$WG_EP_HOST" | grep -Eq '^[0-9.]+$'; then PARSE_ERR="IPv4 地址无效"; return 1
   elif printf '%s' "$WG_EP_HOST" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'; then WG_EP_KIND=name
-  else PARSE_ERR="SOCKS5 的地址 $WG_EP_HOST 不对（IPv6 地址要用方括号，比如 [2001:db8::1]:1080）。"; return 1
+  else PARSE_ERR="$_p_label 的地址 $WG_EP_HOST 不对（IPv6 地址要用方括号，比如 [2001:db8::1]:${_p_defport:-1080}）。"; return 1
   fi
-  LANDING_TYPE=socks5
+  LANDING_TYPE="$_p_type"
   case "$WG_EP_HOST" in *:*) WG_EP="[$WG_EP_HOST]:$WG_EP_PORT" ;; *) WG_EP="$WG_EP_HOST:$WG_EP_PORT" ;; esac
   WG_PRIV=""; WG_PUB=""; WG_PSK=""; WG_ADDR=""; WG_ADDR4=""; WG_ADDR6=""
   WG_DNS=""; WG_MTU=""; WG_ALLOWED=""; WG_KA=25
@@ -1145,12 +1176,12 @@ get_conf() { # get_conf <保存到>
   while :; do
     _try=$((_try + 1))
     say ""
-    say "请粘贴 WireGuard 配置（从 [Interface] 到 [Peer] 最后一行），或直接粘贴 SOCKS5 链接（socks5://…）。"
-    say "粘贴 WireGuard 后按一次回车（没反应就再按一次回车或 Ctrl+D）；粘贴 SOCKS5 链接按回车自动识别。"
+    say "请粘贴 WireGuard 配置（从 [Interface] 到 [Peer] 最后一行），或直接粘贴代理链接（socks5://、http://、https://）。"
+    say "粘贴 WireGuard 后按一次回车（没反应就再按一次回车或 Ctrl+D）；粘贴代理链接按回车自动识别。"
     say "（也可以直接输入配置文件的路径，比如 /root/wg0.conf）"
     if read_conf_paste "$_dst" && parse_conf "$_dst"; then
-      if [ "$LANDING_TYPE" = socks5 ]; then
-        info "已自动识别为 SOCKS5 落地：${WG_EP_HOST}:${WG_EP_PORT}${S5_USER:+（带认证）}${S5_NAME:+（$S5_NAME）}"
+      if _is_proxy_type "$LANDING_TYPE"; then
+        info "已自动识别为 $(_proxy_label "$LANDING_TYPE") 落地：${WG_EP_HOST}:${WG_EP_PORT}${S5_USER:+（带认证）}${S5_NAME:+（$S5_NAME）}"
       else
         info "配置检查通过：本端地址 $(printf '%s' "$WG_ADDR" | tr ',' ' ')，落地机 ${WG_EP_HOST}:${WG_EP_PORT}"
       fi
@@ -1541,7 +1572,7 @@ _ep_dev_show() { # 状态页用：WireGuard 连落地机实际走哪张网卡
 _live_sync() { # _live_sync [落地]
   [ "$MODE" = kernel ] || return 0
   _lnd_load "${1:-}" || return 0
-  [ "$LANDING_TYPE" = socks5 ] && return 0
+  _is_proxy_type "$LANDING_TYPE" && return 0
   _iface=$(_landing_iface "$LND")
   [ "$(_epm)" = "$(_landing_epmark "$LND")" ] && _ep_rule_sync "$LND"
   _cur=$(cat "/sys/class/net/$_iface/mtu" 2>/dev/null); _want=$(wg_mtu)
@@ -1559,18 +1590,22 @@ _gw_landing_json() { # _gw_landing_json <名字>
     _sp=$(_lst_get "$1" SOCKS_PORT); _dp=$(_lst_get "$1" DNS_PORT)
     _stag="socks-$1"; _dtag="dns-$1"; _ntag="wg-dns-$1"
     if [ "$_kind" = socks5 ]; then _wtag="s5-$1"
+    elif [ "$_kind" = http ]; then _wtag="http-$1"
+    elif [ "$_kind" = https ]; then _wtag="https-$1"
     elif [ "$MODE" = kernel ]; then _wtag="wg-out-$1"
     else _wtag="wg-$1"; fi
   else
     _sp=$(st_get SOCKS_PORT); _dp=$(st_get DNS_PORT)
     _stag=socks-in; _dtag=dns-in; _ntag=wg-dns
     if [ "$_kind" = socks5 ]; then _wtag=s5
+    elif [ "$_kind" = http ]; then _wtag=http
+    elif [ "$_kind" = https ]; then _wtag=https
     elif [ "$MODE" = kernel ]; then _wtag=wg-out
     else _wtag=wg; fi
   fi
   case "$_sp" in ''|*[!0-9]*) return 1 ;; esac
   case "$_dp" in ''|*[!0-9]*) return 1 ;; esac
-  if [ "$_kind" = socks5 ]; then _mtu=1408; else _mtu=$(wg_mtu); fi
+  if _is_proxy_type "$_kind"; then _mtu=1408; else _mtu=$(wg_mtu); fi
   WGL_PRIV="$WG_PRIV" WGL_PSK="$WG_PSK" WGL_S5U="$S5_USER" WGL_S5P="$S5_PASS" "$JQ" -nc \
     --arg kind "$_kind" --arg name "$1" --arg iface "$(_landing_iface "$1")" --argjson mark "$(_landing_mark "$1")" \
     --arg wtag "$_wtag" --arg stag "$_stag" --arg dtag "$_dtag" --arg ntag "$_ntag" \
@@ -1614,9 +1649,10 @@ write_gw_json() { # write_gw_json <输出文件>
     "$JQ" --arg mode "$MODE" '
     . as $landings | env.WGL_SU as $su | env.WGL_SPW as $spw |
     def words: split(" ") | map(select(length > 0));
-    def need_local: ($mode != "kernel") or any($landings[]; .kind == "socks5");
+    def is_proxy: .kind == "socks5" or .kind == "http" or .kind == "https";
+    def need_local: ($mode != "kernel") or any($landings[]; is_proxy);
     def wg_obs: if $mode == "kernel" then
-        [ $landings[] | select(.kind != "socks5") | { type: "direct", tag: .wtag, bind_interface: .iface, routing_mark: .mark } ]
+        [ $landings[] | select(is_proxy | not) | { type: "direct", tag: .wtag, bind_interface: .iface, routing_mark: .mark } ]
       else [] end;
     def s5_obs:
       [ $landings[] | select(.kind == "socks5") |
@@ -1624,8 +1660,17 @@ write_gw_json() { # write_gw_json <输出文件>
            domain_resolver: { server: "local", strategy: .epstrat } }
          + (if .s5_user != "" then { username: .s5_user } else {} end)
          + (if .s5_pass != "" then { password: .s5_pass } else {} end)) ];
+    def http_obs:
+      [ $landings[] | select(.kind == "http" or .kind == "https") |
+        ({ type: "http", tag: .wtag, server: .host, server_port: .port,
+           domain_resolver: { server: "local", strategy: .epstrat } }
+         + (if .s5_user != "" then { username: .s5_user } else {} end)
+         + (if .s5_pass != "" then { password: .s5_pass } else {} end)
+         + (if .kind == "https" then
+              { tls: ({ enabled: true } + (if (.host | test("^[0-9.]+$|:")) then {} else { server_name: .host } end)) }
+            else {} end)) ];
     def wg_eps: if $mode != "kernel" then
-        [ $landings[] | select(.kind != "socks5") | {
+        [ $landings[] | select(is_proxy | not) | {
             type: "wireguard", tag: .wtag, system: false, mtu: .mtu,
             address: (.addrs | words), private_key: .priv,
             peers: [ ({ address: .host, port: .port, public_key: .pub,
@@ -1639,7 +1684,7 @@ write_gw_json() { # write_gw_json <输出文件>
       dns: {
         servers: (
           [ $landings[] |
-            if .kind == "socks5" then
+            if is_proxy then
               { type: "tcp", tag: .ntag, server: .dns, detour: .wtag }
             else
               ({ type: "udp", tag: .ntag, server: .dns }
@@ -1660,7 +1705,7 @@ write_gw_json() { # write_gw_json <输出文件>
         rules: (
           [ $landings[] |
             [ { inbound: [.dtag], action: "hijack-dns" } ]
-            + (if .kind == "socks5" then []
+            + (if is_proxy then []
                else
                  [ { inbound: [.stag], action: "resolve", server: .ntag, strategy: .strat } ]
                  # 隧道只支持一种 IP 时，另一种 IP 的目标直接拒绝（客户端会马上改用能用的那种），不会走服务器自己的 IP
@@ -1677,7 +1722,7 @@ write_gw_json() { # write_gw_json <输出文件>
         default_domain_resolver: { server: $landings[0].ntag, strategy: $landings[0].strat }
       }
     }
-    + (if (wg_obs + s5_obs | length) > 0 then { outbounds: (wg_obs + s5_obs) } else {} end)
+    + (if (wg_obs + s5_obs + http_obs | length) > 0 then { outbounds: (wg_obs + s5_obs + http_obs) } else {} end)
     + (if (wg_eps | length) > 0 then { endpoints: wg_eps } else {} end)' > "$1" || return 1
   chmod 600 "$1"
 }
@@ -1749,7 +1794,7 @@ _owned_link() {
 
 _rules_sync() {
   _lnd_load "${1:-}" || return 1
-  [ "$LANDING_TYPE" = socks5 ] && return 0
+  _is_proxy_type "$LANDING_TYPE" && return 0
   _iface=$(_landing_iface "$LND"); _mark=$(_landing_mark "$LND")
   case "$(_landing_table "$LND")" in 0|253|254|255) return 1 ;; esac
   _table=$(_landing_table "$LND"); _pref=$(_landing_pref "$LND")
@@ -1921,7 +1966,7 @@ kernel_up() { # kernel_up [落地]：不给名字就对所有落地各建一张�
     return 0
   fi
   _lnd_load "${1:-}" || return 1
-  if [ "$LANDING_TYPE" = socks5 ]; then
+  if _is_proxy_type "$LANDING_TYPE"; then
     _has ip && kernel_down "$LND"
     return 0
   fi
@@ -1984,7 +2029,7 @@ kernel_down() { # kernel_down [落地]：不给名字就拆掉所有落地的网
 # 巡检用：网卡在、规则在就什么都不做；规则被别的程序清掉了就补上；网卡没了返回 1（让服务重启）
 kernel_ensure() { # kernel_ensure [落地]
   _lnd_load "${1:-}" || return 1
-  [ "$LANDING_TYPE" = socks5 ] && return 0
+  _is_proxy_type "$LANDING_TYPE" && return 0
   _iface=$(_landing_iface "$LND"); _table=$(_landing_table "$LND")
   ip link show dev "$_iface" >/dev/null 2>&1 || return 1
   _owned_link "$LND" || return 1
@@ -2806,12 +2851,12 @@ do_status() {
       _ifs=""
       for _n in ${_names:-""}; do
         _lnd_load "$_n" 2>/dev/null
-        [ "$LANDING_TYPE" = socks5 ] || _ifs="$_ifs $(_landing_iface "$_n")"
+        _is_proxy_type "$LANDING_TYPE" || _ifs="$_ifs $(_landing_iface "$_n")"
       done
       if [ -n "$_ifs" ]; then
         say "  模式：内核网卡模式（网卡${_ifs}，Table = off，只有带标记的流量走它）"
       else
-        say "  模式：SOCKS5 代理模式（通过 sing-box 转发，不需要网卡）"
+        say "  模式：代理模式（通过 sing-box 转发，不需要网卡）"
       fi ;;
     *) say "  模式：无网卡模式（sing-box 转发，不需要 TUN 和内核模块）" ;;
   esac
@@ -2822,8 +2867,8 @@ do_status() {
   for _n in ${_names:-""}; do
     _tag=""; [ -n "$_n" ] && _tag="落地 $_n："
     if ! _lnd_load "$_n"; then warn "  ${_tag}配置坏了：$PARSE_ERR"; continue; fi
-    if [ "$LANDING_TYPE" = socks5 ]; then
-      say "  ${_tag}类型：SOCKS5    代理地址：${WG_EP_HOST}:${WG_EP_PORT}${S5_USER:+（带认证）}${S5_NAME:+    备注：$S5_NAME}"
+    if _is_proxy_type "$LANDING_TYPE"; then
+      say "  ${_tag}类型：$(_proxy_label "$LANDING_TYPE")    代理地址：${WG_EP_HOST}:${WG_EP_PORT}${S5_USER:+（带认证）}${S5_NAME:+    备注：$S5_NAME}"
       say "  ${_tag}走这个落地的端口：$(_lget "$_n" PORTS)"
       continue
     fi
@@ -2850,7 +2895,7 @@ do_status() {
   for _n in ${_names:-""}; do
     _tag=""; [ -n "$_n" ] && _tag="落地 $_n："
     _lnd_load "$_n" 2>/dev/null
-    _lkind="WireGuard"; [ "$LANDING_TYPE" = socks5 ] && _lkind="SOCKS5"
+    _lkind="WireGuard"; _is_proxy_type "$LANDING_TYPE" && _lkind=$(_proxy_label "$LANDING_TYPE")
     _wip=$(wg_exit_ip "$_n")
     if [ -n "$_wip" ]; then
       say "  ${_tag}${_lkind} 出口 IP：$_wip"
@@ -2858,8 +2903,8 @@ do_status() {
       elif [ "$_wip" != "$_sip" ]; then info "${_tag}${_lkind} 是通的，出口 IP 和服务器 IP 不一样，分流正常。"
       else warn "${_tag}${_lkind} 出口 IP 和服务器 IP 一样，请检查落地配置。"; fi
     else
-      if [ "$LANDING_TYPE" = socks5 ]; then
-        err "通过 SOCKS5${_n:+（落地 $_n）}访问不了外网。可能原因：代理失效、用户名密码不对、或代理服务器连不上。"
+      if _is_proxy_type "$LANDING_TYPE"; then
+        err "通过 $(_proxy_label "$LANDING_TYPE")${_n:+（落地 $_n）}访问不了外网。可能原因：代理失效、用户名密码不对、或代理服务器连不上。"
       else
         err "通过 WireGuard${_n:+（落地 $_n）}访问不了外网。可能原因：配置失效（换了钥匙？）、落地机连不上、或服务器屏蔽了 UDP。"
       fi
@@ -3007,7 +3052,7 @@ do_test() { # do_test [端口]
     _wips="$_wips $_n:$_w"
     _kind=$(_landing_kind "$_n")
     if [ -n "$_n" ]; then say "  落地 $_n 的 $_kind 出口 IP：${_w:-没测出来（落地不通）}"
-    else say "  WireGuard 出口 IP：${_w:-没测出来（落地不通）}"; fi
+    else say "  ${_kind:-WireGuard} 出口 IP：${_w:-没测出来（落地不通）}"; fi
   done
   say ""
   _tdir=$(mktemp -d "${TMPDIR:-/tmp}/wgl-test.XXXXXX") || die "建不了临时目录"
@@ -3109,7 +3154,7 @@ gen_gateway() {
 
 _landing_kind() {
   _lnd_load "$1" >/dev/null 2>&1 || return 1
-  if [ "$LANDING_TYPE" = socks5 ]; then printf SOCKS5; else printf WireGuard; fi
+  if _is_proxy_type "$LANDING_TYPE"; then _proxy_label "$LANDING_TYPE"; else printf WireGuard; fi
 }
 
 start_and_check_gateway() { # start_and_check_gateway [落地]：重启网关，测这个落地的出口 IP（不给落地就测默认落地的）
@@ -3242,11 +3287,11 @@ do_update() {
     if [ -n "$LANDINGS" ]; then
       for _n in $LANDINGS; do
         _lnd_load "$_n" 2>/dev/null
-        [ "$LANDING_TYPE" = socks5 ] && continue
+        _is_proxy_type "$LANDING_TYPE" && continue
         case "$(_lget "$_n" EP_MARK)" in ''|retry) _gw_changed=1 ;; esac
       done
     else
-      [ "$LANDING_TYPE" != socks5 ] && case "$(st_get EP_MARK)" in ''|retry) _gw_changed=1 ;; esac
+      _is_proxy_type "$LANDING_TYPE" || case "$(st_get EP_MARK)" in ''|retry) _gw_changed=1 ;; esac
     fi
   fi
   # 3. 网关程序、网关配置、开机服务都没变，而且网关现在是通的：不重启网关，走 WireGuard 的节点一秒都不断。
@@ -3263,7 +3308,7 @@ do_update() {
     fi
     WIP=$(wg_exit_ip "$_first_landing")
     if [ -z "$WIP" ]; then
-      warn "更新后 WireGuard 没测通（更新前是好的），自动换回旧版。"
+      warn "更新后 $(_landing_kind "$_first_landing") 没测通（更新前是好的），自动换回旧版。"
       _update_rollback "$_bk"; install_services; start_and_check_gateway; rm -rf "$_bk"
       die "已换回旧版 ${_old_ver:-}，节点照常能用。请把上面的提示发出来。"
     fi
@@ -3315,7 +3360,7 @@ do_self_update() {
 do_install() {
   need_root
   detect_os; detect_init; detect_virt; detect_net
-  printf "\n${BOLD}wg-luodi：WireGuard / SOCKS5 落地一键脚本（版本 %s）${NC}\n" "$WGL_VERSION"
+  printf "\n${BOLD}wg-luodi：WireGuard / SOCKS5 / HTTP(S) 落地一键脚本（版本 %s）${NC}\n" "$WGL_VERSION"
   print_env
   # 已经装过、又没给新配置/新端口：直接更新到这个版本（配置、端口、模式都保留）
   if installed && [ -z "$WG_CONF_FILE$WG_PORTS" ] && [ "${WGL_FORCE_REINSTALL:-0}" != 1 ]; then
@@ -3338,7 +3383,7 @@ do_install() {
   mkdir -p "$WGL_DIR"; chmod 700 "$WGL_DIR"
   _tc=$(mktemp "$WGL_DIR/wg.conf.XXXXXX") || die "无法创建临时配置"
   trap 'rm -f "$_tc"; _unlock' EXIT
-  step "[1/2] 落地配置（WireGuard 或 SOCKS5）"
+  step "[1/2] 落地配置（WireGuard / SOCKS5 / HTTP / HTTPS）"
   get_conf "$_tc"
   step "[2/2] 端口"
   get_ports "$(_all_ports)"
@@ -3359,9 +3404,9 @@ do_install() {
   step "[自动] 后面不用你操作了"
   check_endpoint
   ensure_singbox
-  if [ "$LANDING_TYPE" = socks5 ]; then
+  if _is_proxy_type "$LANDING_TYPE"; then
     MODE=userspace
-    info "模式：SOCKS5 代理模式（通过 sing-box 转发，不需要网卡和内核模块）"
+    info "模式：$(_proxy_label "$LANDING_TYPE") 代理模式（通过 sing-box 转发，不需要网卡和内核模块）"
   else
     choose_mode "$_req"
   fi
@@ -3614,7 +3659,7 @@ do_add_landing() { # do_add_landing [名字]：再加一份 WireGuard 配置（�
   case " $LANDINGS " in *" $_name "*) die "已经有落地 $_name 了。" ;; esac
   _tc=$(mktemp "$WGL_DIR/wg.conf.XXXXXX") || die "无法创建临时配置"
   trap 'rm -f "$_tc"; _unlock' EXIT
-  step "[1/2] 落地配置（落地 $_name，WireGuard 或 SOCKS5）"
+  step "[1/2] 落地配置（落地 $_name，WireGuard / SOCKS5 / HTTP / HTTPS）"
   get_conf "$_tc"
   step "[2/2] 端口（走落地 $_name 的节点端口）"
   get_ports ""
@@ -3722,8 +3767,8 @@ do_landings() { # 列出各落地：名字、落地机、端口、出口 IP
   for _n in $LANDINGS; do
     if ! _lnd_load "$_n"; then warn "  $_n：配置坏了：$PARSE_ERR"; continue; fi
     _wip=""; [ -n "$_up" ] && _wip=$(wg_exit_ip "$_n")
-    if [ "$LANDING_TYPE" = socks5 ]; then
-      say "  $_n：[SOCKS5] ${WG_EP_HOST}:${WG_EP_PORT}${S5_NAME:+（$S5_NAME）}，端口 $(_lst_get "$_n" PORTS)，出口 IP ${_wip:-没测出来}"
+    if _is_proxy_type "$LANDING_TYPE"; then
+      say "  $_n：[$(_proxy_label "$LANDING_TYPE")] ${WG_EP_HOST}:${WG_EP_PORT}${S5_NAME:+（$S5_NAME）}，端口 $(_lst_get "$_n" PORTS)，出口 IP ${_wip:-没测出来}"
     else
       say "  $_n：落地机 ${WG_EP_HOST}:${WG_EP_PORT}，端口 $(_lst_get "$_n" PORTS)，出口 IP ${_wip:-没测出来}"
     fi
@@ -3865,7 +3910,7 @@ do_speed() { # do_speed [落地]：测这个落地的速度（不给落地就测
   [ -n "$_lnd" ] && _lnd_load "$_lnd"
   step "测速（每项下载 25MB，最多 20 秒，全部测完一两分钟）"
   if [ -n "$_lnd" ]; then say "  落地：$_lnd${_def_note:+（有多个落地，没指定就默认测第一个；测别的：wg-luodi speed <落地名>）}"; fi
-  _use_kern=0; [ "$MODE" = kernel ] && [ "$LANDING_TYPE" != socks5 ] && _use_kern=1
+  _use_kern=0; [ "$MODE" = kernel ] && ! _is_proxy_type "$LANDING_TYPE" && _use_kern=1
   if [ "$_use_kern" = 1 ]; then
     say "  WireGuard 连落地机走的网卡：$(_ep_dev_show)    隧道 MTU：$(wg_mtu)"
     [ "$(_lget "$_lnd" EP_MARK)" = off ] && [ -n "$(_l2tp_note)" ] && \
@@ -3893,8 +3938,8 @@ do_speed() { # do_speed [落地]：测这个落地的速度（不给落地就测
   say "  ③ 经网关（节点实际走的路）：${_w:-测不出来} Mbps"
   say "  ④ 服务器平时的出口：${_d:-测不出来} Mbps$(_l2tp_note)"
   say ""
-  if [ "$LANDING_TYPE" = socks5 ]; then
-    [ -n "$_w" ] || warn "SOCKS5 下载失败，无法比较速度。"
+  if _is_proxy_type "$LANDING_TYPE"; then
+    [ -n "$_w" ] || warn "$(_proxy_label "$LANDING_TYPE") 下载失败，无法比较速度。"
     return 0
   fi
   _speed_verdict "$_raw" "$_raw4" "$_w" "$_d" | sed 's/^/  结论：/; s/^  结论：    /        /'
@@ -3910,14 +3955,14 @@ do_menu() {
     say "  2) 逐个节点实测出口 IP"
     say "  3) 添加走落地的端口"
     say "  4) 去掉走落地的端口"
-    say "  5) 更换某个落地的配置（WireGuard 或 SOCKS5）"
+    say "  5) 更换某个落地的配置（WireGuard / SOCKS5 / HTTP / HTTPS）"
     say "  6) 切换模式（内核网卡 / 无网卡）"
     say "  7) 重新应用（节点被别的脚本重建后用）"
     say "  8) 重启网关"
     say "  9) 卸载（恢复所有节点、删除全部）"
     say "  10) 更新 wg-luodi 到最新版（配置、端口都保留）"
     say "  11) 测速（落地和服务器平时的出口对比）"
-    say "  12) 添加一个落地（再加一份 WireGuard 或 SOCKS5 配置）"
+    say "  12) 添加一个落地（再加一份 WireGuard / SOCKS5 / HTTP / HTTPS 配置）"
     say "  13) 删除一个落地"
     say "  14) 落地列表（各落地的端口和出口 IP）"
     say "  15) 给落地改名"
@@ -3947,16 +3992,16 @@ do_menu() {
 
 usage() {
   cat <<EOF
-wg-luodi $WGL_VERSION —— WireGuard / SOCKS5 落地管理
+wg-luodi $WGL_VERSION —— WireGuard / SOCKS5 / HTTP(S) 落地管理
   wg-luodi                 打开中文菜单
   wg-luodi status          查看状态和出口 IP
   wg-luodi test [端口]      逐个节点实测出口 IP
   wg-luodi speed [落地]     测速：WireGuard 和服务器平时的出口对比（不给落地就测第一个）
   wg-luodi add-port [落地] 端口…   添加走落地的端口（只有一个落地时落地名可以省略）
   wg-luodi del-port [落地] 端口…   去掉走落地的端口
-  wg-luodi set-conf [落地] [文件|socks5://…]  更换某个落地的配置（支持 WireGuard 或 SOCKS5）
+  wg-luodi set-conf [落地] [文件|代理链接]  更换某个落地的配置（支持 WireGuard / SOCKS5 / HTTP / HTTPS）
   wg-luodi landings        列出所有落地（名字、端口、出口 IP）
-  wg-luodi add-landing [名字]   再加一个落地（支持 WireGuard 和 SOCKS5 混合同时在线）
+  wg-luodi add-landing [名字]   再加一个落地（支持 WireGuard / SOCKS5 / HTTP / HTTPS 混合同时在线）
   wg-luodi del-landing <名字> [-y]   删除一个落地（它的端口恢复成不走 WireGuard）
   wg-luodi rename-landing <旧> <新>   给落地改名
   wg-luodi mode auto|kernel|userspace   切换模式（userspace = 强制无网卡模式）

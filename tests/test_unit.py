@@ -1093,6 +1093,11 @@ class Socks5Test(unittest.TestCase):
         (d / "wg.conf").write_text(content)
         (d / "state").write_text("PORTS=%s\nEP_FAM=%s\nEP_MARK=\nSOCKS_PORT=%s\nDNS_PORT=%s\n" % (ports, fam, sp, dp))
 
+    def _check_sb(self, path):
+        if have_bins():
+            c = subprocess.run([BIN + "/sing-box", "check", "-c", str(path)], capture_output=True, text=True)
+            self.assertEqual(c.returncode, 0, c.stderr)
+
     def test_gw_json_socks5_standalone(self):
         self.sb.etc.mkdir(exist_ok=True)
         (self.sb.etc / "state").write_text("MODE=userspace\nLANDINGS=s5a s5b\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
@@ -1101,6 +1106,7 @@ class Socks5Test(unittest.TestCase):
         out = self.sb.etc / "gw.json"
         r = self.sb.source('MODE=userspace; write_gw_json "%s"' % out)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self._check_sb(out)
         g = json.loads(out.read_text())
         self.assertNotIn("endpoints", g)
         obs = {o["tag"]: o for o in g["outbounds"]}
@@ -1131,6 +1137,7 @@ class Socks5Test(unittest.TestCase):
         out = self.sb.etc / "gw-k.json"
         r = self.sb.source('MODE=kernel; write_gw_json "%s"' % out)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self._check_sb(out)
         gk = json.loads(out.read_text())
         self.assertNotIn("endpoints", gk)
         obs = {o["tag"]: o for o in gk["outbounds"]}
@@ -1144,6 +1151,7 @@ class Socks5Test(unittest.TestCase):
         out2 = self.sb.etc / "gw-u.json"
         r = self.sb.source('MODE=userspace; write_gw_json "%s"' % out2)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self._check_sb(out2)
         gu = json.loads(out2.read_text())
         self.assertEqual([e["tag"] for e in gu["endpoints"]], ["wg-us"])
         self.assertEqual([o["tag"] for o in gu["outbounds"]], ["s5-jp"])
@@ -1159,6 +1167,78 @@ class Socks5Test(unittest.TestCase):
         ip_log = self.sb.fake_log()
         self.assertNotIn("link del", ip_log)
         self.assertNotIn("route flush", ip_log)
+        self.assertNotIn("type wireguard", ip_log)
+
+    def test_parse_https_and_http_proxy(self):
+        # 用户示例：无认证、长子域名、自定义端口
+        host = "06ha0h40re9rmne184qe5uk507olsaqvm2f7ctfn0p7lnada2ndibib4g8.by-us-fmt-5-edge-7.bringyour.com"
+        uri = f"https://{host}:7161\n"
+        out = self.parse(uri).stdout.strip().split("|")
+        self.assertEqual(out, ["OK", "https", host, "7161", "name", "", "", ""])
+        # 默认端口
+        out = self.parse("https://proxy.example.com\n").stdout.strip().split("|")
+        self.assertEqual(out, ["OK", "https", "proxy.example.com", "443", "name", "", "", ""])
+        out = self.parse("http://proxy.example.com/path?x=1#http-node\n").stdout.strip().split("|")
+        self.assertEqual(out, ["OK", "http", "proxy.example.com", "80", "name", "", "", "http-node"])
+        # IPv6 无端口默认 443
+        out = self.parse("https://[2001:db8::1]\n").stdout.strip().split("|")
+        self.assertEqual(out, ["OK", "https", "2001:db8::1", "443", "6", "", "", ""])
+        # 带认证
+        out = self.parse("https://u1:p1@192.0.2.8:8443#tls\n").stdout.strip().split("|")
+        self.assertEqual(out, ["OK", "https", "192.0.2.8", "8443", "4", "u1", "p1", "tls"])
+
+    def test_gw_json_https_and_http_proxy(self):
+        host = "06ha0h40re9rmne184qe5uk507olsaqvm2f7ctfn0p7lnada2ndibib4g8.by-us-fmt-5-edge-7.bringyour.com"
+        self.sb.etc.mkdir(exist_ok=True)
+        (self.sb.etc / "state").write_text("MODE=userspace\nLANDINGS=hp ht hip\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
+        self._add_landing("hp", f"https://{host}:7161\n", 41001, 41002, "31001")
+        self._add_landing("ht", "http://alice:secret@192.0.2.9:8080\n", 41003, 41004, "31002")
+        self._add_landing("hip", "https://u1:p1@192.0.2.8:8443\n", 41005, 41006, "31003")
+        out = self.sb.etc / "gw.json"
+        r = self.sb.source('MODE=userspace; write_gw_json "%s"' % out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self._check_sb(out)
+        g = json.loads(out.read_text())
+        self.assertNotIn("endpoints", g)
+        obs = {o["tag"]: o for o in g["outbounds"]}
+        self.assertEqual(obs["https-hp"]["type"], "http")
+        self.assertEqual(obs["https-hp"]["server"], host)
+        self.assertEqual(obs["https-hp"]["server_port"], 7161)
+        self.assertEqual(obs["https-hp"]["tls"], {"enabled": True, "server_name": host})
+        self.assertNotIn("username", obs["https-hp"])
+        self.assertEqual(obs["http-ht"]["type"], "http")
+        self.assertEqual(obs["http-ht"]["server"], "192.0.2.9")
+        self.assertEqual(obs["http-ht"]["server_port"], 8080)
+        self.assertEqual(obs["http-ht"]["username"], "alice")
+        self.assertEqual(obs["http-ht"]["password"], "secret")
+        self.assertNotIn("tls", obs["http-ht"])
+        self.assertEqual(obs["https-hip"]["tls"], {"enabled": True})
+        dns_svrs = {s["tag"]: s for s in g["dns"]["servers"]}
+        self.assertEqual(dns_svrs["wg-dns-hp"]["type"], "tcp")
+        self.assertEqual(dns_svrs["wg-dns-hp"]["detour"], "https-hp")
+        self.assertIn("local", dns_svrs)
+        self.assertFalse(any(x.get("action") == "resolve" for x in g["route"]["rules"]))
+        self.assertIn({"inbound": ["socks-hp"], "outbound": "https-hp"}, g["route"]["rules"])
+
+    def test_status_mode_for_https_only_in_kernel_mode(self):
+        self.sb.etc.mkdir(exist_ok=True)
+        (self.sb.etc / "state").write_text("MODE=kernel\nINIT=openrc\nLANDINGS=hp\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
+        self._add_landing("hp", "https://proxy.example.com:7161\n", 41003, 41004, "31002")
+        r = self.sb.source('gw_active() { return 0; }; server_ip() { echo 203.0.113.5; }; '
+                           'wg_exit_ip() { echo 198.51.100.9; }; v6_report() { :; }; do_status')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("模式：代理模式", r.stdout)
+        self.assertNotIn("模式：SOCKS5 代理模式", r.stdout)
+        self.assertIn("类型：HTTPS", r.stdout)
+
+    def test_kernel_up_and_ensure_skip_https(self):
+        self.sb.etc.mkdir(exist_ok=True)
+        (self.sb.etc / "state").write_text("MODE=kernel\nLANDINGS=hp\nSOCKS_USER=u0\nSOCKS_PASS=p0\n")
+        self._add_landing("hp", "https://proxy.example.com:7161\n", 41003, 41004, "31002")
+        r = self.sb.source('MODE=kernel; kernel_up hp && kernel_ensure hp && echo "OK"')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK", r.stdout)
+        ip_log = self.sb.fake_log()
         self.assertNotIn("type wireguard", ip_log)
 
 

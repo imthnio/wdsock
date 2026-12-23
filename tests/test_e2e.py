@@ -338,6 +338,34 @@ exec "$HOME/tools/curl" "$@"
         self.assertIn(f"落地 default 的 WireGuard 出口 IP：{WG_IP}", r.stdout)
         self.assertNotIn("没测通", r.stdout)
 
+        # 9f. 真实的带认证 HTTP 代理上游与 WireGuard / SOCKS5 混用。
+        http_up, http_echo = free_port(), free_port()
+        http_pw = uuid.uuid4().hex
+        http_ip = "198.51.100.9"
+        self.procs.append(subprocess.Popen(
+            [sys.executable, str(sb.tmp / "echo.py"), self.ip, str(http_echo), http_ip]))
+        http_remote = sb.tmp / "http-proxy.json"
+        http_remote.write_text(json.dumps({
+            "inbounds": [{"type": "http", "listen": "127.0.0.1", "listen_port": http_up,
+                          "users": [{"username": "htest", "password": http_pw}]}],
+            "outbounds": [{"type": "direct", "tag": "out"}],
+            "route": {"rules": [{"port": self.e1, "action": "route-options", "override_port": http_echo}],
+                      "final": "out"},
+        }))
+        self.procs.append(subprocess.Popen([BIN + "/sing-box", "run", "-c", str(http_remote)],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        time.sleep(1)
+        http_uri = sb.tmp / "http.conf"
+        http_uri.write_text(f"http://htest:{http_pw}@127.0.0.1:{http_up}\n")
+        r = sb.run_cmd(["add-landing", "hproxy"], {"WG_CONF_FILE": str(http_uri), "WG_PORTS": str(p[2])})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("HTTP 通了", r.stdout)
+        self.assertIn(http_ip, r.stdout)
+        self.assertNotIn(http_pw, r.stdout + r.stderr)
+        r = sb.run_cmd(["test", str(p[2])])
+        self.assertIn(f"出口 {http_ip} = HTTP ✔", r.stdout)
+        self.assertNotIn("没测通", r.stdout)
+
         # ---- 10. 卸载：所有节点配置逐字节还原，文件全部删掉，节点还在正常跑 ----
         r = sb.run_cmd(["uninstall", "-y"], timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
