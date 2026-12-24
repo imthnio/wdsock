@@ -52,10 +52,9 @@ def reality_keypair():
 
 def free_port():
     while True:
-        s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s1.bind(("127.0.0.1", 0))
-        p = s1.getsockname()[1]
-        s1.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1:
+            s1.bind(("127.0.0.1", 0))
+            p = s1.getsockname()[1]
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s2:
                 s2.bind(("0.0.0.0", p))
@@ -66,11 +65,9 @@ def free_port():
 
 
 def box_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.connect(("192.0.2.1", 9))
-    ip = s.getsockname()[0]
-    s.close()
-    return ip
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))
+        return s.getsockname()[0]
 
 
 FAKE_IP = r'''#!/bin/sh
@@ -137,9 +134,11 @@ bindir = os.environ["XN_BIN_DIR"]
 
 def alive():
     try:
-        pid = int(open(pidf).read())
+        with open(pidf) as f:
+            pid = int(f.read())
         os.kill(pid, 0)
-        st = open("/proc/%d/stat" % pid).read().split(")")[-1].split()[0]
+        with open("/proc/%d/stat" % pid) as f:
+            st = f.read().split(")")[-1].split()[0]
         return st != "Z"
     except Exception:
         return False
@@ -151,7 +150,8 @@ def spec():
     if name.startswith("xray-node-"):
         nid = name[len("xray-node-"):]
         nd = os.path.join(os.environ["XN_NODES"], nid)
-        core = open(os.path.join(nd, "core")).read().strip()
+        with open(os.path.join(nd, "core")) as f:
+            core = f.read().strip()
         pre = None
         if os.environ.get("FAKE_DJD_HOOK") == "1" and os.path.exists(wcmd):
             pre = sh + [wcmd, "hook", nid]
@@ -170,16 +170,18 @@ def start():
         return 0
     if pre and subprocess.run(pre).returncode != 0:
         return 1
-    logf = open(os.path.join(d, name + ".out"), "a")
-    p = subprocess.Popen(cmd, stdout=logf, stderr=logf, start_new_session=True)
-    open(pidf, "w").write(str(p.pid))
+    with open(os.path.join(d, name + ".out"), "a") as logf:
+        p = subprocess.Popen(cmd, stdout=logf, stderr=logf, start_new_session=True)
+    with open(pidf, "w") as f:
+        f.write(str(p.pid))
     time.sleep(1.5)
     return 0 if alive() else 1
 
 def stop():
     cmd, pre, post = spec()
     if alive():
-        pid = int(open(pidf).read())
+        with open(pidf) as f:
+            pid = int(f.read())
         os.kill(pid, signal.SIGTERM)
         for _ in range(50):
             if not alive():

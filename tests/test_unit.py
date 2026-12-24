@@ -76,6 +76,19 @@ class ConfTest(unittest.TestCase):
             self.assertTrue(self.parse(wg_conf(rand_key(), rand_key(), "192.0.2.1:51820", **opts))
                             .stdout.startswith("ERR|"), opts)
 
+    def test_leading_zeros_normalized_for_json(self):
+        conf = wg_conf(rand_key(), rand_key(), "192.0.2.1:05182", extra="PersistentKeepalive = 025\n")
+        conf = conf.replace("[Interface]\n", "[Interface]\nMTU = 01400\n")
+        f = self.sb.tmp / "lz.conf"
+        f.write_text(conf)
+        r = self.sb.source('parse_conf "%s" && echo "$WG_MTU|$WG_KA|$WG_EP_PORT"' % f)
+        self.assertEqual(r.stdout.strip(), "1400|25|5182", r.stderr)
+        conf0 = wg_conf(rand_key(), rand_key(), "192.0.2.1:51820", extra="PersistentKeepalive = 00\n")
+        f0 = self.sb.tmp / "lz0.conf"
+        f0.write_text(conf0)
+        r0 = self.sb.source('parse_conf "%s" && echo "$WG_KA"' % f0)
+        self.assertEqual(r0.stdout.strip(), "25", r0.stderr)
+
     def test_errors(self):
         k1, k2 = rand_key(), rand_key()
         cases = [

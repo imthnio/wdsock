@@ -179,7 +179,7 @@ ask() { # ask "问题" "默认值"
 
 # 随机字符串（字母数字），用来生成本机网关的用户名和密码。
 rand_str() { # rand_str <长度>
-  _rs=$(tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c "$1")
+  _rs=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c "$1")
   [ "${#_rs}" -eq "$1" ] || _rs=$(od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n' | head -c "$1")
   printf '%s' "$_rs"
 }
@@ -300,8 +300,14 @@ _lnd_load() { # _lnd_load <名字>
 # 从全局 state 里删掉一键（迁移后清理老键用）
 _st_del() { # _st_del <名字>
   [ -f "$STATE" ] || return 0
-  grep -v "^$1=" "$STATE" > "$STATE.tmp.$$" 2>/dev/null || true
-  mv -f "$STATE.tmp.$$" "$STATE" 2>/dev/null
+  grep -v "^$1=" "$STATE" > "$STATE.tmp.$$" 2>/dev/null
+  _rc=$?
+  if [ "$_rc" -le 1 ] && mv -f "$STATE.tmp.$$" "$STATE" 2>/dev/null; then
+    chmod 600 "$STATE" 2>/dev/null
+    return 0
+  fi
+  rm -f "$STATE.tmp.$$"
+  return 1
 }
 # 所有落地端口的并集（去重、从小到大；没落地时读全局 PORTS，老布局用）
 _all_ports() {
@@ -1057,10 +1063,10 @@ parse_conf() { # parse_conf <文件>：自动识别 WireGuard 配置或 SOCKS5 �
     PARSE_ERR="AllowedIPs 里没有 0.0.0.0/0（或 Address 里没有 IPv4）。这不是“全部流量走隧道”的落地配置，请向提供商要一份全局（0.0.0.0/0）的配置。"
     return 1
   fi
-  case "$WG_MTU" in ''|*[!0-9]*) WG_MTU="" ;; esac
+  case "$WG_MTU" in ''|*[!0-9]*) WG_MTU="" ;; *) WG_MTU=$(printf '%s' "$WG_MTU" | sed 's/^0*//') ;; esac
   if [ -n "$WG_MTU" ] && { [ "$WG_MTU" -lt 1280 ] || [ "$WG_MTU" -gt 9000 ]; }; then WG_MTU=""; fi
-  case "$WG_KA" in ''|*[!0-9]*) WG_KA=25 ;; esac
-  case "$WG_KA" in 0) WG_KA=25 ;; *) _port_ok "$WG_KA" || { PARSE_ERR="PersistentKeepalive 超出范围"; return 1; } ;; esac
+  case "$WG_KA" in ''|*[!0-9]*) WG_KA=25 ;; *) WG_KA=$(printf '%s' "$WG_KA" | sed 's/^0*//') ;; esac
+  case "$WG_KA" in ''|0) WG_KA=25 ;; *) _port_ok "$WG_KA" || { PARSE_ERR="PersistentKeepalive 超出范围"; return 1; } ;; esac
   # DNS：选第一个能用的。只有 IPv4 隧道时选 IPv4 的 DNS；没写就用 1.1.1.1。
   WG_DNS1=""
   for _d in $(printf '%s' "$WG_DNS" | tr ',' ' '); do
@@ -2748,12 +2754,14 @@ _speed() { # _speed [curl 参数…]
 # 同时开 N 个连接下载，速度加起来（Mbps）。单个连接受延迟、丢包限制跑不满时，多个连接加起来会明显更快。
 _speed_par() { # _speed_par <N> [curl 参数…]
   _pn=$1; shift; _pi=0; _pf="$WGL_DIR/speed.$$"
+  trap 'rm -f "$_pf".*' EXIT INT TERM
   rm -f "$_pf".*
   # 每个结果后面补一个换行：_speed 打印的数字不带换行，几个文件直接连起来会粘成一个数
   while [ "$_pi" -lt "$_pn" ]; do ( _speed "$@"; echo ) > "$_pf.$_pi" & _pi=$((_pi + 1)); done
   wait
   cat "$_pf".* 2>/dev/null | awk '{ s += $1 } END { if (s <= 0) exit 1; printf "%.1f", s }'; _pr=$?
   rm -f "$_pf".*
+  trap - EXIT INT TERM
   return $_pr
 }
 # 到 1.1.1.1 的平均延迟（毫秒），ping 的参数（比如 -m 标记）原样传进去。iputils 和 busybox 的输出都认。
@@ -2794,14 +2802,15 @@ _l2tp_note() {
 # 所以改用 L2TP-VPS 的维护账号 l2tp-fetch 去查：L2TP-VPS 只允许这个账号走服务器自己的网络访问 HTTPS，
 # 查到的就是服务器自己的公网 IP（NAT 小鸡也一样，比读网卡地址准）。
 pub_ip() { # pub_ip <4|6>
+  case "$1" in 4|6) ;; *) return 1 ;; esac
   _has curl || return 1
   _via_fetch=""
   _l2tp_active && _has su && id l2tp-fetch >/dev/null 2>&1 && _via_fetch=1
   for _u in https://api64.ipify.org https://icanhazip.com; do
     if [ -n "$_via_fetch" ]; then
-      _r=$(_to 10 su -s /bin/sh -c "curl -$1 -fsS -A Mozilla/5.0 --connect-timeout 5 --max-time 8 $_u" l2tp-fetch 2>/dev/null | tr -d ' \r\n')
+      _r=$(_to 10 su -s /bin/sh -c "curl -$1 -q --noproxy '' -fsS -A Mozilla/5.0 --connect-timeout 5 --max-time 8 $_u" l2tp-fetch 2>/dev/null | tr -d ' \r\n')
     else
-      _r=$(_to 10 curl -"$1" -fsS -A 'Mozilla/5.0' --connect-timeout 5 --max-time 8 "$_u" 2>/dev/null | tr -d ' \r\n')
+      _r=$(_to 10 curl -"$1" -q --noproxy "" -fsS -A 'Mozilla/5.0' --connect-timeout 5 --max-time 8 "$_u" 2>/dev/null | tr -d ' \r\n')
     fi
     if [ "$1" = 4 ] && _is_ip4 "$_r"; then printf '%s' "$_r"; return 0; fi
     if [ "$1" = 6 ] && _is_ip6 "$_r"; then printf '%s' "$_r"; return 0; fi
@@ -3057,6 +3066,8 @@ do_test() { # do_test [端口]
   done
   say ""
   _tdir=$(mktemp -d "${TMPDIR:-/tmp}/wgl-test.XXXXXX") || die "建不了临时目录"
+  _cp=""
+  trap '[ -n "$_cp" ] && kill "$_cp" 2>/dev/null; rm -rf "$_tdir"' EXIT INT TERM
   discover_nodes > "$_tdir/list"
   while IFS='|' read -r k c st sn b al; do
     [ -n "$k" ] && [ "$k" != panel ] || continue
@@ -3080,7 +3091,7 @@ do_test() { # do_test [端口]
         _cp=$!
         _i=0; while [ "$_i" -lt 10 ] && ! port_listening "$_lp" tcp; do _i=$((_i + 1)); sleep 1; done
         _got=$(ip_via -x "http://127.0.0.1:$_lp")
-        kill "$_cp" 2>/dev/null; wait "$_cp" 2>/dev/null
+        kill "$_cp" 2>/dev/null; wait "$_cp" 2>/dev/null; _cp=""
         if [ -z "$_got" ]; then
           _res="${RED}没测通${NC}（节点没响应或这条路不通）"
         elif [ "$_should" != 直连 ] && [ -n "$_wip" ] && [ "$_got" = "$_wip" ]; then _res="${GREEN}出口 $_got = $_should ✔${NC}${_pl:+（落地 $_pl）}"
@@ -3094,6 +3105,7 @@ do_test() { # do_test [端口]
     done
   done < "$_tdir/list"
   rm -rf "$_tdir"
+  trap - EXIT INT TERM
 }
 
 # ---------- 22. 安装 ----------

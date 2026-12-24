@@ -135,8 +135,14 @@ exec "$HOME/tools/curl" "$@"
     def cleanup(cls):
         for p in cls.procs + [cls.land]:
             if p:
-                p.terminate()
-                p.wait(timeout=10)
+                try:
+                    p.terminate()
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+                except Exception:
+                    pass
         cls.sb.cleanup()
 
     def conf_file(self, priv, name="wg.conf"):
